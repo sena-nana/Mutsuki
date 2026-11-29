@@ -419,6 +419,7 @@ pub fn reference_coding_agent_test_profile() -> AgentRuntimeProfile {
             },
             compaction_service: Some("mutsuki.agent.context.compaction@1".into()),
             provider_options: serde_json::json!({}),
+            cache_policy: mutsuki_agent_contracts::ContextCachePolicy::default(),
         })
         .permission_policy(AgentPermissionPolicy {
             auto_allow: vec![
@@ -538,6 +539,7 @@ mod tests {
                 },
                 compaction_service: Some("mutsuki.agent.compaction@1".into()),
                 provider_options: serde_json::json!({}),
+                cache_policy: ContextCachePolicy::default(),
             })
             .permission_policy(AgentPermissionPolicy {
                 auto_allow: vec![ToolSideEffect::None, ToolSideEffect::WorkspaceRead],

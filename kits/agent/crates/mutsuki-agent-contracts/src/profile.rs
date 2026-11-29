@@ -85,6 +85,8 @@ pub struct AgentContextPolicy {
     pub compaction_service: Option<String>,
     #[serde(default)]
     pub provider_options: Value,
+    #[serde(default)]
+    pub cache_policy: crate::ContextCachePolicy,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

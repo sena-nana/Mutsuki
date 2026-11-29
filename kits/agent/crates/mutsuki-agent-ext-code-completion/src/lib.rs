@@ -512,6 +512,7 @@ impl CodeCompletionService {
                 result_context: None,
                 // Explicitly no Agent session.
                 session_id: None,
+                cache_policy: None,
             },
             // Explicitly no tools.
             tools: Vec::new(),
@@ -835,11 +836,7 @@ impl ModelProtocolAdapter for DeterministicCompletionAdapter {
                 message: AgentMessage::assistant(insert),
                 stop_reason: mutsuki_agent_contracts::AgentModelStopReason::Stop,
                 tool_calls: Vec::new(),
-                usage: mutsuki_agent_contracts::AgentUsage {
-                    input_tokens: user.len() as u64,
-                    output_tokens: 8,
-                    total_tokens: user.len() as u64 + 8,
-                },
+                usage: mutsuki_agent_contracts::AgentUsage::new(user.len() as u64, 8),
                 cost_microunits: 0,
                 raw: Some(json!({ "confidence": confidence })),
                 output_resource: None,

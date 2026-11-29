@@ -5779,15 +5779,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nana-tracking-protocol"
-version = "0.1.0"
-source = "git+https://github.com/sena-nana/NanaTracking.git?rev=785654745c71558aaaafc7a39e5b15cef74f75ad#785654745c71558aaaafc7a39e5b15cef74f75ad"
-dependencies = [
- "serde",
- "sha2 0.10.9",
-]
-
-[[package]]
 name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5827,20 +5818,6 @@ checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
 dependencies = [
  "memchr",
  "minimal-lexical",
-]
-
-[[package]]
-name = "ntp-mutsuki-link"
-version = "0.1.0"
-dependencies = [
- "mutsuki-link-core",
- "mutsuki-link-pairing",
- "mutsuki-link-quic",
- "nana-tracking-protocol",
- "quinn",
- "rcgen",
- "rustls",
- "tokio",
 ]
 
 [[package]]

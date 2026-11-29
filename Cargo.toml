@@ -33,6 +33,8 @@ members = [
 resolver = "2"
 exclude = [
     "fuzz",
+    # NanaTracking.git is unavailable and NanaLive uses nightly-only `trim-paths`.
+    "crates/link/crates/ntp-mutsuki-link",
     "kits/agent/examples/rust-agent-tool",
     "kits/agent/examples/rust-model-provider",
     "kits/agent/templates/rust-agent-tool",
@@ -71,7 +73,6 @@ libloading = "0.9.0"
 md5 = "0.8.1"
 mdns-sd = { version = "0.21.3", default-features = false }
 mime_guess = "2.0"
-nana-tracking-protocol = { version = "0.1.0", git = "https://github.com/sena-nana/NanaTracking.git", rev = "785654745c71558aaaafc7a39e5b15cef74f75ad", default-features = false, features = ["std"] }
 plist = "1.7"
 proc-macro2 = "1.0"
 qrcode = { version = "0.14", default-features = false, features = ["image"] }

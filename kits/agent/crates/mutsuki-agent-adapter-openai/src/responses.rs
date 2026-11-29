@@ -265,6 +265,7 @@ fn responses_payload(value: ModelGenerateRequest) -> Result<Value, ProtocolError
         )));
     }
 
+    let cache_policy = value.request.cache_policy.as_ref().filter(|p| p.enabled);
     let mut payload = json!({
         "model": value.request.model,
         "input": input,
@@ -279,9 +280,12 @@ fn responses_payload(value: ModelGenerateRequest) -> Result<Value, ProtocolError
         payload["temperature"] = json!(temperature);
     }
     if !value.tools.is_empty() {
+        let mut tools = value.tools;
+        if cache_policy.is_some_and(|p| p.deterministic_tool_order) {
+            tools.sort_by(|a, b| a.name.cmp(&b.name));
+        }
         payload["tools"] = Value::Array(
-            value
-                .tools
+            tools
                 .into_iter()
                 .map(|tool| {
                     json!({
@@ -378,23 +382,36 @@ fn parse_responses_body(body: Value) -> Result<AgentModelGenerateResult, Protoco
         AgentModelStopReason::ToolCalls
     };
 
+    let input_tokens = body
+        .pointer("/usage/input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let output_tokens = body
+        .pointer("/usage/output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let total_tokens = body
+        .pointer("/usage/total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+    let cache_read_tokens = body
+        .pointer("/usage/input_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            body.pointer("/usage/prompt_cache_hit_tokens")
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or_default();
     Ok(AgentModelGenerateResult {
         message: AgentMessage::assistant(text),
         stop_reason,
         tool_calls,
         usage: AgentUsage {
-            input_tokens: body
-                .pointer("/usage/input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or_default(),
-            output_tokens: body
-                .pointer("/usage/output_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or_default(),
-            total_tokens: body
-                .pointer("/usage/total_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or_default(),
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            cache_read_tokens,
+            cache_creation_tokens: 0,
         },
         cost_microunits: 0,
         raw: Some(body),
@@ -507,6 +524,7 @@ mod tests {
                 result_protocol_id: None,
                 result_context: None,
                 session_id: None,
+                cache_policy: None,
             },
             tools: vec![tool],
             structured_output: None,
@@ -617,5 +635,33 @@ mod tests {
             .unwrap();
         assert_eq!(result.message.content, "ok");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn responses_sorts_tools_deterministically_and_parses_cached_tokens() {
+        let mut req = sample_request();
+        req.request.cache_policy =
+            Some(mutsuki_agent_contracts::ContextCachePolicy::harness_default());
+        req.tools = vec![
+            AgentToolDescriptor::new("z_tool", "test.z@1", "z"),
+            AgentToolDescriptor::new("a_tool", "test.a@1", "a"),
+        ];
+        let payload = responses_payload(req).unwrap();
+        assert_eq!(payload["tools"][0]["name"], "a_tool");
+        assert_eq!(payload["tools"][1]["name"], "z_tool");
+
+        let parsed = parse_responses_body(json!({
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": {
+                "input_tokens": 50,
+                "output_tokens": 10,
+                "total_tokens": 60,
+                "input_tokens_details": {"cached_tokens": 40}
+            }
+        }))
+        .unwrap();
+        assert_eq!(parsed.usage.cache_read_tokens, 40);
+        assert_eq!(parsed.usage.cache_hit_ratio(), Some(0.8));
     }
 }

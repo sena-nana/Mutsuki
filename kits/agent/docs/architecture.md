@@ -22,11 +22,20 @@ Runtime -------- Adapter -------- Plugin
 ## Runtime
 
 `mutsuki-agent-services` 拥有 session coordinator、turn 状态、approval、interaction、
-budget、checkpoint 语义和 `AgentRuntimeProfile` validation。AgentLoop 将类型化 interaction
-tool call 持久为等待点，并以版本绑定的 resolution 继续原 session/turn；产品 Host 不得用
-新 user message 或隐藏直调模拟恢复。昂贵或可取消的步骤由 orchestration runner 通过
+budget、checkpoint 语义和 `AgentRuntimeProfile` validation。`mutsuki-plugin-agent-loop`
+按职责拆分为 `plugin`（主循环编排）、`approval`（权限规划与裁决）、`interaction`（交互与中断恢复）
+和 `context_bridge`（Context/Session/Event 桥接）；approval/interaction/tool-recovery 请求
+统一绑定单调事件版本（`effective_session_version(event_sequence, message_count)`），确保与
+`ContextInjected` / `ToolCallStarted` 共同推进的 `SessionVersion` 一致。AgentLoop 将类型化
+interaction tool call 持久为等待点，并以版本绑定的 resolution 继续原 session/turn；产品 Host
+不得用新 user message 或隐藏直调模拟恢复。昂贵或可取消的步骤由 orchestration runner 通过
 `TaskAwaitRunnerAdapter` 提交回 Core；Runtime 不拥有 scheduler、worker、ResultRouter 或
 通用重试器。
+
+宿主插件作用域装载由 `mutsuki_runtime_host::PluginScopeBuilder` 提供原子化构造入口
+（`PluginScopeManager::scope_builder`）：依赖声明、服务提供/发布与 `ScopedEffect` 注册都在
+同一个 `activate` / `activate_blocking` 事务中完成，任意阶段失败即自动 `rollback_activation`
+并清理已注册 effect，避免半激活泄漏。
 
 上下文压缩由 profile 的 `context.compaction_service` 显式启用。Host 在安装或刷新
 `AgentRuntimeProfile` 时调用 `AgentLoop::configure_profile`；AgentLoop 把同一 turn 的 model/provider
@@ -95,7 +104,14 @@ approval UI、session 列表和业务 command。Persona 可编译为 system inst
   `mutsuki.agent.context.provider/collect@1`。required 失败 fail loud；可选失败降级。
 - 能力 seam 按 Protocol / Host 注入的 Provider / Plugin Consumer 组装。未注入
   process/browser/search 则 `agent.provider_unavailable`，禁止暗默 Fake。
-- `mutsuki.agent.session/trajectory@1` 按 provenance 只读投影；产品 UI 以后消费。
+- `mutsuki.agent.session/trajectory@1` 按 provenance 只读投影（含 `ReasoningDelta`、`ApprovalRequest`、
+  `InteractionRequested` / `InteractionResolved`、`SubAgentStatus`、`Failed`、`Cancelled` 等完整事件，
+  并聚合 `TrajectoryMetrics` 中的累计 usage / `cache_hit_ratio` / 首响延迟与总耗时）；产品 UI 以后消费。
+- Prefix/Prompt Cache 优化策略通过 `AgentContextPolicy.cache_policy`（`ContextCachePolicy`）配置并由
+  `mutsuki-plugin-agent-loop` 传递至 `AgentModelGenerateRequest.cache_policy`：Adapter 据此启用确定性
+  工具排序、保留完整多系统提示消息、写入 Anthropic `cache_control: {"type":"ephemeral"}` 断点或 OpenAI
+  `prompt_cache_key`，并将 Anthropic / OpenAI / DeepSeek 缓存指标统一投影到 `AgentUsage`
+  （`cache_read_tokens`、`cache_creation_tokens`、`cache_hit_ratio()`）。
 
 Bot 桥把 ICL / 人格放在 submit metadata（`context_injections`），不塞进 user text。
 AstrBot 只作 IM 功能清单，落 Bot Flow / Profile 插件，不进 Harness 内核。不抄巨型

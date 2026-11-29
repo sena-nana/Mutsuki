@@ -25,6 +25,31 @@ pub struct ContextBudget {
     pub max_items: Option<u32>,
 }
 
+/// First-class prompt prefix caching policy propagated from `AgentRuntimeProfile`
+/// through `AgentLoop` into protocol model adapters.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextCachePolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub deterministic_tool_order: bool,
+    #[serde(default)]
+    pub anthropic_ephemeral_breakpoints: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_key_prefix: Option<String>,
+}
+
+impl ContextCachePolicy {
+    pub fn harness_default() -> Self {
+        Self {
+            enabled: true,
+            deterministic_tool_order: true,
+            anthropic_ephemeral_breakpoints: true,
+            cache_key_prefix: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextPriority {

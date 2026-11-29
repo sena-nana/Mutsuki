@@ -391,6 +391,7 @@ fn endpoint(provider: &ProviderInstanceDescriptor) -> Result<Url, ProtocolError>
 }
 
 fn payload(value: ModelGenerateRequest, stream: bool) -> Value {
+    let cache_policy = value.request.cache_policy.as_ref().filter(|p| p.enabled);
     let mut payload = serde_json::Map::from_iter([
         ("model".into(), Value::String(value.request.model)),
         (
@@ -405,12 +406,32 @@ fn payload(value: ModelGenerateRequest, stream: bool) -> Value {
     if let Some(max_tokens) = value.request.max_output_tokens {
         payload.insert("max_completion_tokens".into(), json!(max_tokens));
     }
+    if let Some(prefix) = cache_policy
+        .and_then(|p| p.cache_key_prefix.as_deref())
+        .map(str::trim)
+        .filter(|prefix| !prefix.is_empty())
+    {
+        let cache_key = match value
+            .request
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            Some(session_id) => format!("{prefix}:{session_id}"),
+            None => prefix.to_owned(),
+        };
+        payload.insert("prompt_cache_key".into(), Value::String(cache_key));
+    }
     if !value.tools.is_empty() {
+        let mut tools = value.tools;
+        if cache_policy.is_some_and(|p| p.deterministic_tool_order) {
+            tools.sort_by(|a, b| a.name.cmp(&b.name));
+        }
         payload.insert(
             "tools".into(),
             Value::Array(
-                value
-                    .tools
+                tools
                     .into_iter()
                     .map(|tool| {
                         json!({
@@ -574,23 +595,44 @@ fn parse_response(body: Value) -> Result<AgentModelGenerateResult, ProtocolError
         Some("stop") | None => AgentModelStopReason::Stop,
         Some(_) => AgentModelStopReason::Other,
     };
+    let input_tokens = body
+        .pointer("/usage/prompt_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let output_tokens = body
+        .pointer("/usage/completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let total_tokens = body
+        .pointer("/usage/total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+    let cache_read_tokens = body
+        .pointer("/usage/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            body.pointer("/usage/prompt_cache_hit_tokens")
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or_default();
+    let cache_creation_tokens = body
+        .pointer("/usage/prompt_cache_miss_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            body.pointer("/usage/cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or_default();
     Ok(AgentModelGenerateResult {
         message: AgentMessage::assistant(content),
         stop_reason,
         tool_calls,
         usage: AgentUsage {
-            input_tokens: body
-                .pointer("/usage/prompt_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or_default(),
-            output_tokens: body
-                .pointer("/usage/completion_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or_default(),
-            total_tokens: body
-                .pointer("/usage/total_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or_default(),
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
         },
         cost_microunits: 0,
         raw: Some(body),
@@ -852,6 +894,7 @@ mod tests {
                 result_protocol_id: None,
                 result_context: None,
                 session_id: None,
+                cache_policy: None,
             },
             tools: vec![tool],
             structured_output: Some(json!({
@@ -1197,5 +1240,52 @@ mod tests {
             &events[1],
             ModelStreamEvent::ReasoningDelta { sequence: 2, text } if text == "b"
         ));
+    }
+
+    #[test]
+    fn chat_completions_applies_cache_policy_and_parses_deepseek_and_openai_cache_usage() {
+        let mut req = request();
+        req.request.session_id = Some("sess-42".into());
+        req.request.cache_policy = Some(mutsuki_agent_contracts::ContextCachePolicy {
+            enabled: true,
+            deterministic_tool_order: true,
+            anthropic_ephemeral_breakpoints: false,
+            cache_key_prefix: Some("lilia".into()),
+        });
+        req.tools = vec![
+            AgentToolDescriptor::new("z_tool", "test.z@1", "z"),
+            AgentToolDescriptor::new("a_tool", "test.a@1", "a"),
+        ];
+        let body = payload(req, false);
+        assert_eq!(body["prompt_cache_key"], "lilia:sess-42");
+        assert_eq!(body["tools"][0]["function"]["name"], "a_tool");
+        assert_eq!(body["tools"][1]["function"]["name"], "z_tool");
+
+        let deepseek = parse_response(json!({
+            "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "total_tokens": 120,
+                "prompt_cache_hit_tokens": 90,
+                "prompt_cache_miss_tokens": 10
+            }
+        }))
+        .unwrap();
+        assert_eq!(deepseek.usage.cache_read_tokens, 90);
+        assert_eq!(deepseek.usage.cache_creation_tokens, 10);
+        assert_eq!(deepseek.usage.cache_hit_ratio(), Some(0.9));
+
+        let openai = parse_response(json!({
+            "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "total_tokens": 120,
+                "prompt_tokens_details": {"cached_tokens": 75}
+            }
+        }))
+        .unwrap();
+        assert_eq!(openai.usage.cache_read_tokens, 75);
     }
 }

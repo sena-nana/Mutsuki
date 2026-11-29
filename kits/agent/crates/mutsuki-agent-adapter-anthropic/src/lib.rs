@@ -338,13 +338,39 @@ fn messages_payload(value: ModelGenerateRequest) -> Result<Value, ProtocolError>
         "max_tokens": value.request.max_output_tokens.unwrap_or(1024),
         "messages": messages,
     });
-    if let Some(system) = value
+    let cache_policy = value.request.cache_policy.as_ref().filter(|p| p.enabled);
+    let system_messages: Vec<&str> = value
         .request
         .messages
         .iter()
-        .find(|message| message.role == AgentRole::System)
-    {
-        payload["system"] = Value::String(system.content.clone());
+        .filter(|message| message.role == AgentRole::System && !message.content.is_empty())
+        .map(|message| message.content.as_str())
+        .collect();
+    if !system_messages.is_empty() {
+        if cache_policy.is_some_and(|p| p.anthropic_ephemeral_breakpoints) {
+            let last_idx = system_messages.len() - 1;
+            let blocks: Vec<Value> = system_messages
+                .into_iter()
+                .enumerate()
+                .map(|(idx, text)| {
+                    if idx == last_idx {
+                        json!({
+                            "type": "text",
+                            "text": text,
+                            "cache_control": {"type": "ephemeral"},
+                        })
+                    } else {
+                        json!({
+                            "type": "text",
+                            "text": text,
+                        })
+                    }
+                })
+                .collect();
+            payload["system"] = Value::Array(blocks);
+        } else {
+            payload["system"] = Value::String(system_messages.join("\n\n"));
+        }
     }
     if let Some(reasoning) = value.reasoning.as_ref() {
         let effort = anthropic_reasoning_effort(reasoning)?;
@@ -352,16 +378,26 @@ fn messages_payload(value: ModelGenerateRequest) -> Result<Value, ProtocolError>
         payload["output_config"] = json!({"effort": effort});
     }
     if !value.tools.is_empty() {
+        let mut tools = value.tools;
+        if cache_policy.is_some_and(|p| p.deterministic_tool_order) {
+            tools.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        let ephemeral_tools = cache_policy.is_some_and(|p| p.anthropic_ephemeral_breakpoints);
+        let last_idx = tools.len() - 1;
         payload["tools"] = Value::Array(
-            value
-                .tools
+            tools
                 .into_iter()
-                .map(|tool| {
-                    json!({
+                .enumerate()
+                .map(|(idx, tool)| {
+                    let mut entry = json!({
                         "name": tool.name,
                         "description": tool.description,
                         "input_schema": tool.input_schema,
-                    })
+                    });
+                    if ephemeral_tools && idx == last_idx {
+                        entry["cache_control"] = json!({"type": "ephemeral"});
+                    }
+                    entry
                 })
                 .collect(),
         );
@@ -527,15 +563,24 @@ fn parse_messages_response(body: Value) -> Result<AgentModelGenerateResult, Prot
         .pointer("/usage/output_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let cache_read_tokens = body
+        .pointer("/usage/cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_creation_tokens = body
+        .pointer("/usage/cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     Ok(AgentModelGenerateResult {
         message: AgentMessage::assistant(text),
         stop_reason,
         tool_calls,
-        usage: AgentUsage {
+        usage: AgentUsage::with_cache(
             input_tokens,
             output_tokens,
-            total_tokens: input_tokens.saturating_add(output_tokens),
-        },
+            cache_read_tokens,
+            cache_creation_tokens,
+        ),
         cost_microunits: 0,
         raw: Some(body),
         output_resource: None,
@@ -626,6 +671,7 @@ mod tests {
                 result_protocol_id: None,
                 result_context: None,
                 session_id: None,
+                cache_policy: None,
             },
             tools: Vec::new(),
             structured_output: None,
@@ -770,6 +816,7 @@ mod tests {
                 result_protocol_id: None,
                 result_context: None,
                 session_id: None,
+                cache_policy: None,
             },
             tools: Vec::new(),
             structured_output: None,
@@ -900,6 +947,7 @@ mod tests {
                         result_protocol_id: None,
                         result_context: None,
                         session_id: None,
+                        cache_policy: None,
                     },
                     tools: vec![tool],
                     structured_output: None,
@@ -1058,6 +1106,7 @@ mod tests {
                         result_protocol_id: None,
                         result_context: None,
                         session_id: None,
+                        cache_policy: None,
                     },
                     tools: Vec::new(),
                     structured_output: None,
@@ -1067,5 +1116,50 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.class, ProtocolErrorClass::NonRetryable);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn preserves_multiple_system_messages_emits_ephemeral_cache_breakpoints_and_parses_cache_usage()
+    {
+        let mut req = model_request(vec![
+            AgentMessage::system("system rules"),
+            AgentMessage::system("workspace rules"),
+            AgentMessage::user("hello"),
+        ]);
+        req.request.cache_policy =
+            Some(mutsuki_agent_contracts::ContextCachePolicy::harness_default());
+        req.tools = vec![
+            AgentToolDescriptor::new("z_tool", "test.z@1", "z"),
+            AgentToolDescriptor::new("a_tool", "test.a@1", "a"),
+        ];
+
+        let payload = messages_payload(req).unwrap();
+        let system_blocks = payload["system"].as_array().unwrap();
+        assert_eq!(system_blocks.len(), 2);
+        assert_eq!(system_blocks[0]["text"], "system rules");
+        assert!(system_blocks[0].get("cache_control").is_none());
+        assert_eq!(system_blocks[1]["text"], "workspace rules");
+        assert_eq!(system_blocks[1]["cache_control"]["type"], "ephemeral");
+
+        let tools = payload["tools"].as_array().unwrap();
+        assert_eq!(tools[0]["name"], "a_tool");
+        assert!(tools[0].get("cache_control").is_none());
+        assert_eq!(tools[1]["name"], "z_tool");
+        assert_eq!(tools[1]["cache_control"]["type"], "ephemeral");
+
+        let parsed = parse_messages_response(json!({
+            "content": [{"type": "text", "text": "cached"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 25,
+                "cache_read_input_tokens": 80,
+                "cache_creation_input_tokens": 20
+            }
+        }))
+        .unwrap();
+        assert_eq!(parsed.usage.cache_read_tokens, 80);
+        assert_eq!(parsed.usage.cache_creation_tokens, 20);
+        assert_eq!(parsed.usage.cache_hit_ratio(), Some(0.8));
     }
 }

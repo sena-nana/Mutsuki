@@ -587,11 +587,7 @@ mod tests {
                     content: "User asked for the old change; the implementation completed it."
                         .into(),
                     provider_id: "provider-a".into(),
-                    usage: AgentUsage {
-                        input_tokens: 120,
-                        output_tokens: 16,
-                        total_tokens: 136,
-                    },
+                    usage: AgentUsage::new(120, 16),
                     cost_microunits: 42,
                 }),
             )

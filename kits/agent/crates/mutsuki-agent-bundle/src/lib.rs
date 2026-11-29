@@ -568,6 +568,7 @@ mod tests {
                 },
                 compaction_service: Some("mutsuki.agent.context.compaction@1".into()),
                 provider_options: serde_json::json!({}),
+                cache_policy: mutsuki_agent_contracts::ContextCachePolicy::default(),
             })
             .build()
             .expect("reference profile is valid");

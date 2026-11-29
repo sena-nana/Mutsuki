@@ -494,6 +494,25 @@ impl PluginScopeManager {
         )
     }
 
+    pub fn scope_builder(
+        &self,
+        plugin_id: impl Into<String>,
+        plugin_generation: u64,
+        lifetime: PluginLifetime,
+    ) -> PluginScopeBuilder<'_> {
+        PluginScopeBuilder {
+            manager: self,
+            parent: None,
+            plugin_id: plugin_id.into(),
+            plugin_generation,
+            lifetime,
+            dependencies: Vec::new(),
+            isolated_services: Vec::new(),
+            services: Vec::new(),
+            effects: Vec::new(),
+        }
+    }
+
     pub fn provide_service<T>(
         &self,
         scope_id: &ScopeId,
@@ -2223,4 +2242,254 @@ mod tests {
         assert!(manager.snapshots().is_empty());
         assert!(manager.events_after(0).len() <= MAX_SCOPE_EVENTS);
     }
+
+    #[tokio::test]
+    async fn scope_builder_activates_atomically_and_disposes_cleanly() {
+        let manager = PluginScopeManager::new();
+        let parent = manager
+            .scope_builder("builder-parent", 1, PluginLifetime::DrainRequired)
+            .provide_service(TEXT, Arc::new("from-parent".to_string()), false)
+            .activate(Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        let disposed = Arc::new(AtomicBool::new(false));
+        let disposed_flag = disposed.clone();
+        let child = manager
+            .scope_builder("builder-child", 2, PluginLifetime::DrainRequired)
+            .parent(parent.clone())
+            .depends_on(ServiceDependency::required(TEXT.id()))
+            .provide_service(
+                ServiceKey::<String>::new("test.child"),
+                Arc::new("child-service".to_string()),
+                false,
+            )
+            .effect(
+                EffectKind::HostLocal,
+                Box::new(AsyncEffect::new(move || {
+                    let flag = disposed_flag.clone();
+                    async move {
+                        flag.store(true, Ordering::Release);
+                        Ok(())
+                    }
+                })),
+            )
+            .activate(Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        assert_eq!(manager.snapshot(&child).unwrap().state, ScopeState::Active);
+        assert_eq!(
+            manager
+                .resolve_service(&child, TEXT)
+                .unwrap()
+                .unwrap()
+                .service
+                .as_str(),
+            "from-parent"
+        );
+        manager
+            .dispose_scope(&parent, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(disposed.load(Ordering::Acquire));
+        assert!(manager.snapshots().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scope_builder_rolls_back_registered_effects_and_scope_on_failure() {
+        let manager = PluginScopeManager::new();
+        let err = manager
+            .scope_builder("missing-dep", 1, PluginLifetime::DrainRequired)
+            .depends_on(ServiceDependency::required("test.missing"))
+            .activate(Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.error().route, "host.scope.required_service_missing");
+        assert!(manager.snapshots().is_empty());
+
+        let unrelated = manager
+            .scope_builder("unrelated", 1, PluginLifetime::DrainRequired)
+            .activate(Duration::from_secs(1))
+            .await
+            .unwrap();
+        let rolled_back = Arc::new(AtomicBool::new(false));
+        let flag = rolled_back.clone();
+        let err = manager
+            .scope_builder("failing-publish", 1, PluginLifetime::DrainRequired)
+            .effect(
+                EffectKind::HostLocal,
+                Box::new(AsyncEffect::new(move || {
+                    let flag = flag.clone();
+                    async move {
+                        flag.store(true, Ordering::Release);
+                        Ok(())
+                    }
+                })),
+            )
+            .publish_service(unrelated.clone(), TEXT, Arc::new("bad".to_string()), false)
+            .activate(Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.error().route, "host.scope.service_visibility_unrelated");
+        assert!(rolled_back.load(Ordering::Acquire));
+        assert_eq!(manager.snapshots().len(), 1);
+        assert!(manager.snapshot(&unrelated).is_some());
+    }
+}
+
+/// Atomic builder for creating, wiring, and activating a plugin scope with automatic rollback.
+pub struct PluginScopeBuilder<'a> {
+    manager: &'a PluginScopeManager,
+    parent: Option<ScopeId>,
+    plugin_id: String,
+    plugin_generation: u64,
+    lifetime: PluginLifetime,
+    dependencies: Vec<ServiceDependency>,
+    isolated_services: Vec<String>,
+    services: Vec<(Option<ScopeId>, String, HostServiceValue, bool)>,
+    effects: Vec<(EffectKind, Box<dyn ScopedEffect>)>,
+}
+
+impl<'a> PluginScopeBuilder<'a> {
+    #[must_use]
+    pub fn parent(mut self, parent: ScopeId) -> Self {
+        self.parent = Some(parent);
+        self
+    }
+
+    #[must_use]
+    pub fn depends_on(mut self, dependency: ServiceDependency) -> Self {
+        self.dependencies.push(dependency);
+        self
+    }
+
+    #[must_use]
+    pub fn isolate_service(mut self, service_id: impl Into<String>) -> Self {
+        self.isolated_services.push(service_id.into());
+        self
+    }
+
+    #[must_use]
+    pub fn provide_service<T: HostService>(
+        mut self,
+        key: ServiceKey<T>,
+        service: Arc<T>,
+        rebindable: bool,
+    ) -> Self {
+        self.services.push((
+            None,
+            key.id().to_owned(),
+            HostServiceValue::new(service),
+            rebindable,
+        ));
+        self
+    }
+
+    #[must_use]
+    pub fn publish_service<T: HostService>(
+        mut self,
+        visibility_scope: ScopeId,
+        key: ServiceKey<T>,
+        service: Arc<T>,
+        rebindable: bool,
+    ) -> Self {
+        self.services.push((
+            Some(visibility_scope),
+            key.id().to_owned(),
+            HostServiceValue::new(service),
+            rebindable,
+        ));
+        self
+    }
+
+    #[must_use]
+    pub fn effect(mut self, kind: EffectKind, effect: Box<dyn ScopedEffect>) -> Self {
+        self.effects.push((kind, effect));
+        self
+    }
+
+    /// Creates, wires, and commits the scope; rolls back the scope if any step fails.
+    pub async fn activate(self, rollback_timeout: Duration) -> RuntimeResult<ScopeId> {
+        let manager = self.manager;
+        let scope_id = manager.create_scope(
+            self.parent.as_ref(),
+            self.plugin_id,
+            self.plugin_generation,
+            self.lifetime,
+        )?;
+        match apply_created_scope(
+            manager,
+            &scope_id,
+            self.dependencies,
+            self.isolated_services,
+            self.services,
+            self.effects,
+        ) {
+            Ok(()) => Ok(scope_id),
+            Err(error) => {
+                let _ = manager
+                    .rollback_activation(&scope_id, rollback_timeout)
+                    .await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Blocking variant of [`Self::activate`] for synchronous setup paths.
+    pub fn activate_blocking(self, rollback_timeout: Duration) -> RuntimeResult<ScopeId> {
+        let manager = self.manager;
+        let scope_id = manager.create_scope(
+            self.parent.as_ref(),
+            self.plugin_id,
+            self.plugin_generation,
+            self.lifetime,
+        )?;
+        match apply_created_scope(
+            manager,
+            &scope_id,
+            self.dependencies,
+            self.isolated_services,
+            self.services,
+            self.effects,
+        ) {
+            Ok(()) => Ok(scope_id),
+            Err(error) => {
+                let _ = manager.rollback_activation_blocking(&scope_id, rollback_timeout);
+                Err(error)
+            }
+        }
+    }
+}
+
+fn apply_created_scope(
+    manager: &PluginScopeManager,
+    scope_id: &ScopeId,
+    dependencies: Vec<ServiceDependency>,
+    isolated_services: Vec<String>,
+    services: Vec<(Option<ScopeId>, String, HostServiceValue, bool)>,
+    effects: Vec<(EffectKind, Box<dyn ScopedEffect>)>,
+) -> RuntimeResult<()> {
+    for dependency in dependencies {
+        manager.declare_dependency(scope_id, dependency)?;
+    }
+    for service_id in isolated_services {
+        manager.isolate_service(scope_id, service_id)?;
+    }
+    manager.begin_activation(scope_id)?;
+    for (kind, effect) in effects {
+        manager.register_effect(scope_id, kind, effect)?;
+    }
+    for (visibility_scope, service_id, service, rebindable) in services {
+        let visibility = visibility_scope.as_ref().unwrap_or(scope_id);
+        manager.insert_service_value(
+            scope_id,
+            visibility,
+            &service_id,
+            service,
+            rebindable,
+            ScopeState::Activating,
+        )?;
+    }
+    manager.commit_activation(scope_id)
 }

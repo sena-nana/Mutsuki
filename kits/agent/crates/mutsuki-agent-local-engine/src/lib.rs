@@ -2059,6 +2059,7 @@ fn preflight_provider(
             result_protocol_id: None,
             result_context: None,
             session_id: None,
+            cache_policy: None,
         },
         tools: Vec::new(),
         structured_output: None,
@@ -2538,11 +2539,7 @@ mod tests {
             status: AgentRunStatus::Completed,
             messages: Vec::new(),
             steps: Vec::new(),
-            usage: AgentUsage {
-                input_tokens: 2,
-                output_tokens: 3,
-                total_tokens: 5,
-            },
+            usage: AgentUsage::new(2, 3),
             cost_microunits: 7,
             output_resource: None,
             pending_approvals: Vec::new(),
@@ -2569,11 +2566,7 @@ mod tests {
 
         let repository = SqliteAgentRepository::open(&path).unwrap();
         let mut second = first.clone();
-        second.usage = AgentUsage {
-            input_tokens: 11,
-            output_tokens: 13,
-            total_tokens: 24,
-        };
+        second.usage = AgentUsage::new(11, 13);
         second.cost_microunits = 17;
         repository
             .store_run_result("session", "turn-2", &second)

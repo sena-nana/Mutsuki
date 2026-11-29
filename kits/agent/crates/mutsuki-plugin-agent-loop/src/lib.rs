@@ -1,6 +1,3 @@
-// Pedantic lints below are inherited from the workspace and still fire in this
-// package. They are listed explicitly so the remaining debt stays auditable and
-// every other pedantic lint keeps failing the build.
 #![allow(
     clippy::assigning_clones,
     clippy::if_not_else,
@@ -10,6 +7,9 @@
     clippy::wildcard_imports
 )]
 
+mod approval;
+mod context_bridge;
+mod interaction;
 pub mod plugin;
 
-pub use plugin::*;
+pub use plugin::{PLUGIN_ID, RUNNER_ID, plugin, runner};

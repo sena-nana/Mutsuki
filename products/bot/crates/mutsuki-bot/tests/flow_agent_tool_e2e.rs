@@ -92,11 +92,7 @@ impl FlowScriptedProvider {
             message,
             stop_reason,
             tool_calls,
-            usage: AgentUsage {
-                input_tokens: 1,
-                output_tokens: 1,
-                total_tokens: 2,
-            },
+            usage: AgentUsage::new(1, 1),
             cost_microunits: 0,
             raw: None,
             output_resource: None,

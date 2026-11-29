@@ -937,6 +937,7 @@ fn next_edit_generate_request(
         result_protocol_id: None,
         result_context: None,
         session_id: None,
+        cache_policy: None,
     }))
 }
 

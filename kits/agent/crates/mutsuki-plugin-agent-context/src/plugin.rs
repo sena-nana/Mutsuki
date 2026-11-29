@@ -90,6 +90,7 @@ async fn run_task(
                             result_protocol_id: None,
                             result_context: None,
                             session_id: None,
+                            cache_policy: None,
                         })
                         .await
                         .map_err(|error| AgentError::provider_unavailable(error.to_string()))

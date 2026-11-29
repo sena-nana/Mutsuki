@@ -39,11 +39,7 @@ impl ModelProvider for MockModelProvider {
             message: AgentMessage::assistant(content),
             stop_reason: AgentModelStopReason::Stop,
             tool_calls: Vec::new(),
-            usage: AgentUsage {
-                input_tokens,
-                output_tokens,
-                total_tokens: input_tokens.saturating_add(output_tokens),
-            },
+            usage: AgentUsage::new(input_tokens, output_tokens),
             cost_microunits: 0,
             raw: None,
             output_resource: None,

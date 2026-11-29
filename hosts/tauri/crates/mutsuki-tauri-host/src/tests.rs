@@ -177,11 +177,7 @@ impl ModelProvider for TauriAgentProvider {
                     input: json!({"path": "."}),
                 }]
             },
-            usage: AgentUsage {
-                input_tokens: 2,
-                output_tokens: 1,
-                total_tokens: 3,
-            },
+            usage: AgentUsage::new(2, 1),
             cost_microunits: 1,
             raw: None,
             output_resource: None,

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{AgentMessage, AgentToolCall, AgentUsage, ResourceRef};
+use crate::{AgentMessage, AgentToolCall, AgentUsage, ContextCachePolicy, ResourceRef};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -14,7 +14,7 @@ pub enum AgentModelStopReason {
     Other,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentModelGenerateRequest {
     pub model: String,
     pub messages: Vec<AgentMessage>,
@@ -32,6 +32,18 @@ pub struct AgentModelGenerateRequest {
     pub result_context: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_policy: Option<ContextCachePolicy>,
+}
+
+impl AgentModelGenerateRequest {
+    pub fn new(model: impl Into<String>, messages: Vec<AgentMessage>) -> Self {
+        Self {
+            model: model.into(),
+            messages,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

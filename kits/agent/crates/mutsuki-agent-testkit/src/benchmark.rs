@@ -124,11 +124,7 @@ impl ModelProvider for BenchmarkModelProvider {
                 AgentModelStopReason::ToolCalls
             },
             tool_calls,
-            usage: AgentUsage {
-                input_tokens,
-                output_tokens,
-                total_tokens: input_tokens.saturating_add(output_tokens),
-            },
+            usage: AgentUsage::new(input_tokens, output_tokens),
             cost_microunits: 0,
             raw: Some(json!({
                 "fixture_version": BENCHMARK_FIXTURE_VERSION,
@@ -206,6 +202,7 @@ mod tests {
             result_protocol_id: None,
             result_context: None,
             session_id: None,
+            cache_policy: None,
         }
     }
 

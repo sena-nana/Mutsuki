@@ -161,6 +161,7 @@ pub fn model_stream_round_trip() {
             result_protocol_id: None,
             result_context: None,
             session_id: None,
+            cache_policy: None,
         })
         .expect("model generate works");
     let streamed = gateway
@@ -175,6 +176,7 @@ pub fn model_stream_round_trip() {
                 result_protocol_id: None,
                 result_context: None,
                 session_id: None,
+                cache_policy: None,
             },
         })
         .expect("model stream opens ResourceRef");

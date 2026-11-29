@@ -1790,6 +1790,7 @@ fn model_request(scenario: &str, tool_messages: Vec<AgentMessage>) -> AgentModel
         result_protocol_id: None,
         result_context: None,
         session_id: None,
+        cache_policy: None,
     }
 }
 

@@ -38,6 +38,13 @@
   避免在等待用户期间产生未授权副作用。
 - `AgentRunResult.events` 是本次调用产生的单调事件段。持久 session 通过同一次
   `session/append` 原子提交新增消息与事件；事件必须绑定 session 且序号连续。
+- `mutsuki.agent.session/trajectory@1` 返回的 `SessionTrajectory` 包含按顺序投影的
+  `SessionTrajectoryItem`（覆盖消息、推理增量、上下文注入、工具调用、审批、交互、子 Agent 状态与终态
+  信息，并可选携带 `event_id`、`parent_event_id`、`timestamp_unix_ms`、`call_id`、`subagent_id`、`usage`）
+  以及聚合的 `TrajectoryMetrics`（事件总数、各类型计数、耗时及含缓存命中率在内的 `AgentUsage`）。
+- 模型生成协议 `mutsuki.agent.model/generate@1` 与 `.../stream@1` 在 `AgentModelGenerateRequest.cache_policy`
+  上携带可选 `ContextCachePolicy`（来源 `AgentContextPolicy.cache_policy`），`AgentUsage` 携带向后兼容的
+  `cache_read_tokens` 与 `cache_creation_tokens`（缺省为 `0`），用于前缀/提示词缓存观测与复用率统计。
 - `AgentWireAuthority` 位于 Agent Client owner，统一处理 Wire version、idempotency、
   approval/interaction/cancel replay、fork 与 reconnect；产品只实现 `AgentWireRuntime` 和
   持久化注入。Wire peer 必须协商 `interaction-binding` 后才可发送

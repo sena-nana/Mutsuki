@@ -569,6 +569,8 @@ fn parse_http_result(body: serde_json::Value) -> AgentResult<AgentModelGenerateR
             .pointer("/usage/total_tokens")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or_default(),
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
     };
     Ok(AgentModelGenerateResult {
         message: AgentMessage::assistant(content),
@@ -684,6 +686,7 @@ mod http_tests {
             result_protocol_id: None,
             result_context: None,
             session_id: None,
+            cache_policy: None,
         };
 
         assert_eq!(
@@ -830,6 +833,7 @@ mod http_tests {
                 result_protocol_id: None,
                 result_context: None,
                 session_id: None,
+                cache_policy: None,
             })
             .await
             .unwrap();
@@ -870,6 +874,7 @@ mod http_tests {
                 result_protocol_id: None,
                 result_context: None,
                 session_id: None,
+                cache_policy: None,
             })
             .await
             .unwrap_err();
@@ -910,6 +915,7 @@ mod http_tests {
                     result_protocol_id: None,
                     result_context: None,
                     session_id: None,
+                    cache_policy: None,
                 })
                 .await
         });
@@ -955,6 +961,7 @@ mod http_tests {
                 result_protocol_id: None,
                 result_context: None,
                 session_id: None,
+                cache_policy: None,
             })
             .await
             .unwrap_err();

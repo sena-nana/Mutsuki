@@ -140,11 +140,7 @@ impl ScriptedProvider {
             message,
             stop_reason,
             tool_calls,
-            usage: AgentUsage {
-                input_tokens: 3,
-                output_tokens: 2,
-                total_tokens: 5,
-            },
+            usage: AgentUsage::new(3, 2),
             cost_microunits: 7,
             raw: None,
             output_resource: None,

@@ -93,9 +93,9 @@ pub use scheduler::{DefaultScheduler, HostCapacity, RunnerLimits, ScheduleInput,
 pub use mutsuki_runtime_core::{DispatchBudget, LaneBudget, RunnerLoad, ScheduleDecision};
 pub use scope::{
     AsyncEffect, DisposeReport, EffectFuture, EffectId, EffectKind, EffectSnapshot, PluginLifetime,
-    PluginScopeManager, ResolvedService, ScopeEvent, ScopeEventKind, ScopeId, ScopeSnapshot,
-    ScopeState, ScopedEffect, ServiceBinding, ServiceChange, ServiceDependency, ServiceKey,
-    ServiceRequirement,
+    PluginScopeBuilder, PluginScopeManager, ResolvedService, ScopeEvent, ScopeEventKind, ScopeId,
+    ScopeSnapshot, ScopeState, ScopedEffect, ServiceBinding, ServiceChange, ServiceDependency,
+    ServiceKey, ServiceRequirement,
 };
 pub use worker::{
     ExecutionDomainConfig, LaneExecutionPolicy, LaneWorkerSnapshot, WorkerPoolSnapshot,
