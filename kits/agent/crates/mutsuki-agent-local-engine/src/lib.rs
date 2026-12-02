@@ -2059,6 +2059,8 @@ fn preflight_provider(
             result_protocol_id: None,
             result_context: None,
             session_id: None,
+            turn_id: None,
+            tools: Vec::new(),
             cache_policy: None,
         },
         tools: Vec::new(),

@@ -19,13 +19,14 @@ mod native_coding;
 use mutsuki_agent_ext_api::uninjected_context_collect_plugin;
 pub use mutsuki_agent_services::{
     AgentLoop, ContextBuilder, CredentialBrokerService, KnowledgeService, MemoryRouter,
-    PromptRegistry, SessionStore, SkillRegistry, ToolRegistry,
+    PromptRegistry, SessionEventSubscription, SessionStore, SkillRegistry, ToolRegistry,
 };
 pub use mutsuki_agent_services::{
     EchoChildExecutor, RequiredChildExecutor, RuntimeClientChildExecutor,
 };
 pub use mutsuki_plugin_agent_model_gateway::{
-    AdapterBackedModelProvider, HttpModelProvider, HttpModelProviderOptions, ModelGateway,
+    AdapterBackedModelProvider, HttpModelProvider, HttpModelProviderOptions, LiveModelStreamEvent,
+    ModelGateway, ModelStreamSubscription,
 };
 use mutsuki_plugin_agent_proactive::ProactiveScheduleService;
 use mutsuki_runtime_contracts::{PluginManifest, TaskBatch, TaskHandle, TaskOutcome};

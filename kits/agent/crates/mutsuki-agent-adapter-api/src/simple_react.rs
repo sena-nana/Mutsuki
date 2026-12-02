@@ -208,6 +208,8 @@ impl SimpleReact {
                             result_protocol_id: None,
                             result_context: None,
                             session_id: None,
+                            turn_id: None,
+                            tools: Vec::new(),
                             cache_policy: None,
                         },
                         tools: self.tools.clone(),
@@ -340,6 +342,7 @@ mod tests {
                 if step == 0 {
                     Ok(AgentModelGenerateResult {
                         message: AgentMessage::assistant(""),
+                        reasoning: None,
                         stop_reason: AgentModelStopReason::ToolCalls,
                         tool_calls: vec![AgentToolCall {
                             call_id: tool_call_id,
@@ -361,6 +364,7 @@ mod tests {
                     );
                     Ok(AgentModelGenerateResult {
                         message: AgentMessage::assistant("pong"),
+                        reasoning: None,
                         stop_reason: AgentModelStopReason::Stop,
                         tool_calls: Vec::new(),
                         usage: AgentUsage::new(4, 1),

@@ -2,14 +2,16 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use mutsuki_agent_adapter_api::ModelProtocolAdapter;
+use mutsuki_agent_adapter_api::{ModelProtocolAdapter, ModelStreamSink};
 use mutsuki_agent_contracts::{
     AgentError, AgentMessage, AgentModelGenerateRequest, AgentModelGenerateResult,
     AgentModelStopReason, AgentModelStreamRequest, AgentModelStreamResult, AgentResult, AgentRole,
-    AgentToolCall, AgentToolDescriptor, AgentUsage, ModelGenerateRequest, ProtocolError,
-    ProviderInstanceDescriptor,
+    AgentToolCall, AgentToolDescriptor, AgentUsage, ModelGenerateRequest, ModelStreamEvent,
+    ProtocolError, ProviderInstanceDescriptor,
 };
 use mutsuki_agent_sdk::stream_resource_ref;
 
@@ -23,6 +25,40 @@ pub trait ModelProvider: Send + Sync {
     fn generate_async(&self, request: AgentModelGenerateRequest) -> ModelProviderFuture {
         let result = self.generate(request);
         Box::pin(async move { result })
+    }
+
+    fn stream_async(
+        &self,
+        request: AgentModelGenerateRequest,
+        sink: ModelStreamSink,
+    ) -> ModelProviderFuture {
+        let future = self.generate_async(request);
+        Box::pin(async move {
+            let result = future.await?;
+            let mut seq = 0_u64;
+            if let Some(reasoning) = result.reasoning.as_deref()
+                && !reasoning.is_empty()
+            {
+                seq += 1;
+                sink(ModelStreamEvent::ReasoningDelta {
+                    sequence: seq,
+                    text: reasoning.to_owned(),
+                });
+            }
+            if !result.message.content.is_empty() {
+                seq += 1;
+                sink(ModelStreamEvent::MessageDelta {
+                    sequence: seq,
+                    text: result.message.content.clone(),
+                });
+            }
+            seq += 1;
+            sink(ModelStreamEvent::Usage {
+                sequence: seq,
+                value: result.usage.clone(),
+            });
+            Ok(result)
+        })
     }
 }
 
@@ -64,7 +100,7 @@ impl AdapterBackedModelProvider {
         })
     }
 
-    fn adapter_request(&self, request: AgentModelGenerateRequest) -> ModelGenerateRequest {
+    fn adapter_request(&self, mut request: AgentModelGenerateRequest) -> ModelGenerateRequest {
         let reasoning = request
             .metadata
             .as_ref()
@@ -74,9 +110,14 @@ impl AdapterBackedModelProvider {
                     .or_else(|| metadata.get("reasoningEffort"))
             })
             .cloned();
+        let tools = if request.tools.is_empty() {
+            self.tools.as_ref().clone()
+        } else {
+            std::mem::take(&mut request.tools)
+        };
         ModelGenerateRequest {
             request,
-            tools: self.tools.as_ref().clone(),
+            tools,
             structured_output: None,
             reasoning,
         }
@@ -109,27 +150,87 @@ impl ModelProvider for AdapterBackedModelProvider {
                 .map_err(protocol_agent_error)
         })
     }
+
+    fn stream_async(
+        &self,
+        request: AgentModelGenerateRequest,
+        sink: ModelStreamSink,
+    ) -> ModelProviderFuture {
+        let provider = self.provider.clone();
+        let adapter = self.adapter.clone();
+        let request = self.adapter_request(request);
+        Box::pin(async move {
+            adapter
+                .stream_with_sink(provider, request, sink)
+                .await
+                .map_err(protocol_agent_error)
+        })
+    }
 }
 
 fn protocol_agent_error(error: ProtocolError) -> AgentError {
     AgentError::new(error.code, error.message)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveModelStreamEvent {
+    pub session_id: String,
+    pub turn_id: Option<String>,
+    pub event: ModelStreamEvent,
+}
+
+type SubscriberList = Vec<(u64, mpsc::Sender<LiveModelStreamEvent>)>;
+type SubscriberMap = Arc<Mutex<BTreeMap<String, SubscriberList>>>;
+
+pub struct ModelStreamSubscription {
+    session_id: String,
+    subscriber_id: u64,
+    receiver: mpsc::Receiver<LiveModelStreamEvent>,
+    subscribers: SubscriberMap,
+}
+
+impl ModelStreamSubscription {
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<LiveModelStreamEvent> {
+        self.receiver.recv_timeout(timeout).ok()
+    }
+
+    pub fn try_recv(&self) -> Option<LiveModelStreamEvent> {
+        self.receiver.try_recv().ok()
+    }
+}
+
+impl Drop for ModelStreamSubscription {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.subscribers.lock()
+            && let Some(entries) = guard.get_mut(&self.session_id)
+        {
+            entries.retain(|(id, _)| *id != self.subscriber_id);
+            if entries.is_empty() {
+                guard.remove(&self.session_id);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ModelGateway {
-    default_provider: String,
+    default_provider: Arc<Mutex<String>>,
     providers: Arc<Mutex<BTreeMap<String, Arc<dyn ModelProvider>>>>,
     next_stream: Arc<AtomicU64>,
     streams: Arc<Mutex<BTreeMap<String, String>>>,
+    next_subscriber: Arc<AtomicU64>,
+    live_subscribers: SubscriberMap,
 }
 
 impl Default for ModelGateway {
     fn default() -> Self {
         Self {
-            default_provider: String::new(),
+            default_provider: Arc::new(Mutex::new(String::new())),
             providers: Arc::new(Mutex::new(BTreeMap::new())),
             next_stream: Arc::new(AtomicU64::new(0)),
             streams: Arc::new(Mutex::new(BTreeMap::new())),
+            next_subscriber: Arc::new(AtomicU64::new(0)),
+            live_subscribers: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 }
@@ -137,7 +238,7 @@ impl Default for ModelGateway {
 impl ModelGateway {
     pub fn with_default_provider(default_provider: impl Into<String>) -> Self {
         Self {
-            default_provider: default_provider.into(),
+            default_provider: Arc::new(Mutex::new(default_provider.into())),
             ..Self::default()
         }
     }
@@ -147,6 +248,72 @@ impl ModelGateway {
             .lock()
             .expect("model gateway mutex poisoned")
             .insert(provider.provider_id().to_string(), provider);
+    }
+
+    pub fn unregister(&self, provider_id: &str) -> bool {
+        self.providers
+            .lock()
+            .expect("model gateway mutex poisoned")
+            .remove(provider_id)
+            .is_some()
+    }
+
+    pub fn set_default_provider(&self, provider_id: impl Into<String>) {
+        *self
+            .default_provider
+            .lock()
+            .expect("model gateway default_provider mutex poisoned") = provider_id.into();
+    }
+
+    pub fn default_provider(&self) -> String {
+        self.default_provider
+            .lock()
+            .expect("model gateway default_provider mutex poisoned")
+            .clone()
+    }
+
+    pub fn list_provider_ids(&self) -> Vec<String> {
+        self.providers
+            .lock()
+            .expect("model gateway mutex poisoned")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn subscribe_live(&self, session_id: &str) -> ModelStreamSubscription {
+        let subscriber_id = self.next_subscriber.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = mpsc::channel();
+        self.live_subscribers
+            .lock()
+            .expect("model live_subscribers mutex poisoned")
+            .entry(session_id.to_owned())
+            .or_default()
+            .push((subscriber_id, tx));
+        ModelStreamSubscription {
+            session_id: session_id.to_owned(),
+            subscriber_id,
+            receiver: rx,
+            subscribers: Arc::clone(&self.live_subscribers),
+        }
+    }
+
+    fn publish_live(&self, session_id: &str, turn_id: Option<&str>, event: ModelStreamEvent) {
+        let Ok(mut guard) = self.live_subscribers.lock() else {
+            return;
+        };
+        let Some(entries) = guard.get_mut(session_id) else {
+            return;
+        };
+        let live_event = LiveModelStreamEvent {
+            session_id: session_id.to_owned(),
+            turn_id: turn_id.map(str::to_owned),
+            event,
+        };
+        entries.retain(|(_, sender)| sender.send(live_event.clone()).is_ok());
+        if entries.is_empty() {
+            guard.remove(session_id);
+        }
     }
 
     pub fn generate(
@@ -174,7 +341,16 @@ impl ModelGateway {
         &self,
         request: AgentModelStreamRequest,
     ) -> AgentResult<AgentModelStreamResult> {
-        let generated = self.generate_async(request.request).await?;
+        let provider = self.provider(&request.request)?;
+        let session_id = request.request.session_id.clone();
+        let turn_id = request.request.turn_id.clone();
+        let gateway = self.clone();
+        let sink: ModelStreamSink = Arc::new(move |event| {
+            if let Some(session_id) = session_id.as_deref() {
+                gateway.publish_live(session_id, turn_id.as_deref(), event);
+            }
+        });
+        let generated = provider.stream_async(request.request, sink).await?;
         Ok(self.store_stream(generated))
     }
 
@@ -187,10 +363,11 @@ impl ModelGateway {
     }
 
     pub fn health_snapshot(&self) -> ModelGatewayHealth {
+        let default_provider = self.default_provider();
         let providers = self.providers.lock().expect("model gateway mutex poisoned");
         ModelGatewayHealth {
-            default_provider: self.default_provider.clone(),
-            ready: providers.contains_key(&self.default_provider),
+            ready: providers.contains_key(&default_provider),
+            default_provider,
             providers: providers.keys().cloned().collect(),
         }
     }
@@ -199,7 +376,7 @@ impl ModelGateway {
         let provider_id = request
             .provider_hint
             .clone()
-            .unwrap_or_else(|| self.default_provider.clone());
+            .unwrap_or_else(|| self.default_provider());
         self.providers
             .lock()
             .expect("model gateway mutex poisoned")
@@ -222,6 +399,7 @@ impl ModelGateway {
         AgentModelStreamResult {
             stream: stream_resource_ref(PLUGIN_ID, slot),
             message: generated.message,
+            reasoning: generated.reasoning,
             stop_reason: generated.stop_reason,
             tool_calls: generated.tool_calls,
             usage: generated.usage,
@@ -574,6 +752,7 @@ fn parse_http_result(body: serde_json::Value) -> AgentResult<AgentModelGenerateR
     };
     Ok(AgentModelGenerateResult {
         message: AgentMessage::assistant(content),
+        reasoning: None,
         stop_reason,
         tool_calls,
         usage,
@@ -623,6 +802,7 @@ mod http_tests {
             Box::pin(async {
                 Ok(AgentModelGenerateResult {
                     message: AgentMessage::assistant("adapter response"),
+                    reasoning: None,
                     stop_reason: AgentModelStopReason::Stop,
                     tool_calls: Vec::new(),
                     usage: AgentUsage::default(),
@@ -686,6 +866,8 @@ mod http_tests {
             result_protocol_id: None,
             result_context: None,
             session_id: None,
+            turn_id: None,
+            tools: Vec::new(),
             cache_policy: None,
         };
 
@@ -833,6 +1015,8 @@ mod http_tests {
                 result_protocol_id: None,
                 result_context: None,
                 session_id: None,
+                turn_id: None,
+                tools: Vec::new(),
                 cache_policy: None,
             })
             .await
@@ -874,6 +1058,8 @@ mod http_tests {
                 result_protocol_id: None,
                 result_context: None,
                 session_id: None,
+                turn_id: None,
+                tools: Vec::new(),
                 cache_policy: None,
             })
             .await
@@ -915,6 +1101,8 @@ mod http_tests {
                     result_protocol_id: None,
                     result_context: None,
                     session_id: None,
+                    turn_id: None,
+                    tools: Vec::new(),
                     cache_policy: None,
                 })
                 .await
@@ -961,6 +1149,8 @@ mod http_tests {
                 result_protocol_id: None,
                 result_context: None,
                 session_id: None,
+                turn_id: None,
+                tools: Vec::new(),
                 cache_policy: None,
             })
             .await
@@ -968,5 +1158,97 @@ mod http_tests {
         assert_eq!(error.code, "agent.model.http_status");
         assert!(!error.message.contains("TEST_SECRET"));
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn gateway_supports_hot_default_switch_unregister_and_live_stream_subscription() {
+        let gateway = ModelGateway::with_default_provider("p1");
+        let recorded = Arc::new(Mutex::new(None));
+        let adapter: Arc<dyn ModelProtocolAdapter> = Arc::new(RecordingAdapter {
+            descriptor: ModelProtocolAdapterDescriptor {
+                adapter_id: "recording".into(),
+                protocol: "test.recording".into(),
+                version: "1".into(),
+                runner_id: "test.recording.runner".into(),
+                capability: ModelCapability {
+                    streaming: true,
+                    tools: true,
+                    ..ModelCapability::default()
+                },
+            },
+            request: recorded.clone(),
+        });
+        let p1 = AdapterBackedModelProvider::new(
+            ProviderInstanceDescriptor {
+                provider_id: "p1".into(),
+                adapter_id: "recording".into(),
+                endpoint: "https://example.invalid".into(),
+                credential: CredentialRef {
+                    credential_id: "cred".into(),
+                    revision: 1,
+                },
+                models: BTreeMap::from([("m1".into(), ModelCapability::default())]),
+                headers: BTreeMap::new(),
+                compatibility: BTreeMap::new(),
+                remote_execution_allowed: true,
+            },
+            Arc::clone(&adapter),
+            vec![AgentToolDescriptor::new("boot_tool", "test.boot@1", "boot")],
+        )
+        .unwrap();
+        let p2 = AdapterBackedModelProvider::new(
+            ProviderInstanceDescriptor {
+                provider_id: "p2".into(),
+                adapter_id: "recording".into(),
+                endpoint: "https://example.invalid".into(),
+                credential: CredentialRef {
+                    credential_id: "cred".into(),
+                    revision: 1,
+                },
+                models: BTreeMap::from([("m2".into(), ModelCapability::default())]),
+                headers: BTreeMap::new(),
+                compatibility: BTreeMap::new(),
+                remote_execution_allowed: true,
+            },
+            adapter,
+            vec![AgentToolDescriptor::new("boot_tool", "test.boot@1", "boot")],
+        )
+        .unwrap();
+
+        gateway.register(Arc::new(p1));
+        gateway.register(Arc::new(p2));
+        assert_eq!(gateway.list_provider_ids(), vec!["p1", "p2"]);
+
+        gateway.set_default_provider("p2");
+        assert_eq!(gateway.default_provider(), "p2");
+        assert!(gateway.unregister("p1"));
+        assert_eq!(gateway.list_provider_ids(), vec!["p2"]);
+
+        let sub = gateway.subscribe_live("sess-live");
+        let mut req = AgentModelGenerateRequest::new("m2", vec![AgentMessage::user("hi")]);
+        req.session_id = Some("sess-live".into());
+        req.turn_id = Some("turn-live".into());
+        req.tools = vec![AgentToolDescriptor::new(
+            "profile_tool",
+            "test.profile@1",
+            "profile",
+        )];
+        let res = gateway
+            .stream_async(AgentModelStreamRequest { request: req })
+            .await
+            .unwrap();
+        assert_eq!(res.message.content, "adapter response");
+
+        let captured = recorded.lock().unwrap().take().unwrap();
+        assert_eq!(captured.tools.len(), 1);
+        assert_eq!(captured.tools[0].name, "profile_tool");
+
+        let first = sub.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(first.session_id, "sess-live");
+        assert_eq!(first.turn_id.as_deref(), Some("turn-live"));
+        assert!(matches!(
+            first.event,
+            ModelStreamEvent::MessageDelta { text, .. } if text == "adapter response"
+        ));
     }
 }

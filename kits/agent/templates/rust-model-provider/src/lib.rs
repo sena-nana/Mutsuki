@@ -14,6 +14,7 @@ impl ModelProvider for MyModelProvider {
     fn generate(&self, request: AgentModelGenerateRequest) -> AgentResult<AgentModelGenerateResult> {
         Ok(AgentModelGenerateResult {
             message: AgentMessage::assistant(format!("handled by {}", request.model)),
+            reasoning: None,
             // `AgentModelGenerateResult` has no `Default`, so every field is named
             // here. A real provider maps these from its own response.
             stop_reason: AgentModelStopReason::Stop,

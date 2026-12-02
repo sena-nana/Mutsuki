@@ -13,17 +13,19 @@
     clippy::zero_sized_map_values
 )]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::join_all;
 use mutsuki_agent_adapter_api::{
-    CredentialBroker, ModelAdapterFuture, ModelProtocolAdapter, ModelStreamFuture,
+    CredentialBroker, ModelAdapterFuture, ModelProtocolAdapter, ModelStreamFuture, ModelStreamSink,
 };
 use mutsuki_agent_contracts::{
-    AgentContentPart, AgentMessage, AgentModelGenerateResult, AgentModelStopReason, AgentRole,
-    AgentToolCall, AgentUsage, ModelGenerateRequest, ModelProtocolAdapterDescriptor,
-    ModelStreamEvent, ProtocolError, ProtocolErrorClass, ProviderInstanceDescriptor,
+    AgentContentPart, AgentMessage, AgentModelGenerateResult, AgentModelStopReason,
+    AgentModelStreamResult, AgentRole, AgentToolCall, AgentUsage, ModelGenerateRequest,
+    ModelProtocolAdapterDescriptor, ModelStreamEvent, ProtocolError, ProtocolErrorClass,
+    ProviderInstanceDescriptor,
 };
 use mutsuki_agent_sdk::{AgentModelGenerateProtocol, orchestration_runner};
 use reqwest::{Client, StatusCode, Url};
@@ -94,17 +96,30 @@ impl OpenAiCompatibleAdapter {
         }
     }
 
-    async fn request(
+    async fn resolve_bearer_token(
         &self,
-        provider: ProviderInstanceDescriptor,
-        request: ModelGenerateRequest,
-        stream: bool,
-    ) -> Result<Value, ProtocolError> {
-        let endpoint = endpoint(&provider)?;
+        provider: &ProviderInstanceDescriptor,
+        endpoint: &Url,
+    ) -> Result<Option<String>, ProtocolError> {
+        let loopback = matches!(endpoint.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+        if provider.credential.credential_id.trim().is_empty() && loopback {
+            return Ok(None);
+        }
         let credential = self
             .credentials
             .resolve(provider.credential.clone())
             .await?;
+        Ok(Some(credential.expose_secret().to_owned()))
+    }
+
+    async fn send_request(
+        &self,
+        provider: &ProviderInstanceDescriptor,
+        request: ModelGenerateRequest,
+        stream: bool,
+    ) -> Result<(reqwest::Response, u64), ProtocolError> {
+        let endpoint = endpoint(provider)?;
+        let token = self.resolve_bearer_token(provider, &endpoint).await?;
         let timeout_ms = provider
             .compatibility
             .get("timeout_ms")
@@ -116,30 +131,39 @@ impl OpenAiCompatibleAdapter {
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .min(3);
-        let payload = payload(request, stream);
+        let payload = payload(request, stream, &provider.compatibility);
         for attempt in 0..=retries {
-            let mut builder = self
-                .client
-                .post(endpoint.clone())
-                .bearer_auth(credential.expose_secret())
-                .timeout(Duration::from_millis(timeout_ms))
-                .json(&payload);
+            let mut builder = self.client.post(endpoint.clone()).json(&payload);
+            if let Some(secret) = token.as_deref() {
+                builder = builder.bearer_auth(secret);
+            }
+            if !stream {
+                builder = builder.timeout(Duration::from_millis(timeout_ms));
+            }
             for (name, value) in &provider.headers {
                 builder = builder.header(name, value);
             }
-            match builder.send().await {
-                Ok(response) if response.status().is_success() => {
-                    if stream {
-                        let text = response.text().await.map_err(|err| transport_error(&err))?;
-                        return Ok(Value::String(text));
+            let sent = if stream {
+                match tokio::time::timeout(Duration::from_millis(timeout_ms), builder.send()).await
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        if attempt < retries {
+                            continue;
+                        }
+                        return Err(error(
+                            "agent.adapter.transport",
+                            ProtocolErrorClass::Timeout,
+                            "model request timed out",
+                        ));
                     }
-                    return response.json().await.map_err(|_| {
-                        error(
-                            "agent.adapter.invalid_response",
-                            ProtocolErrorClass::Protocol,
-                            "response body is not valid JSON",
-                        )
-                    });
+                }
+            } else {
+                builder.send().await
+            };
+            match sent {
+                Ok(response) if response.status().is_success() => {
+                    return Ok((response, timeout_ms));
                 }
                 Ok(response) if retryable_status(response.status()) && attempt < retries => {
                     continue;
@@ -157,10 +181,130 @@ impl OpenAiCompatibleAdapter {
             "model request retry budget was exhausted",
         ))
     }
+
+    async fn request(
+        &self,
+        provider: ProviderInstanceDescriptor,
+        request: ModelGenerateRequest,
+        stream: bool,
+    ) -> Result<Value, ProtocolError> {
+        let (response, _) = self.send_request(&provider, request, stream).await?;
+        if stream {
+            let text = response.text().await.map_err(|err| transport_error(&err))?;
+            return Ok(Value::String(text));
+        }
+        response.json().await.map_err(|_| {
+            error(
+                "agent.adapter.invalid_response",
+                ProtocolErrorClass::Protocol,
+                "response body is not valid JSON",
+            )
+        })
+    }
+
+    async fn stream_request_with_sink(
+        &self,
+        provider: ProviderInstanceDescriptor,
+        request: ModelGenerateRequest,
+        sink: ModelStreamSink,
+    ) -> Result<AgentModelGenerateResult, ProtocolError> {
+        let (mut response, timeout_ms) = self.send_request(&provider, request, true).await?;
+        let is_json = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+        if is_json {
+            let body: Value = response.json().await.map_err(|_| {
+                error(
+                    "agent.adapter.invalid_response",
+                    ProtocolErrorClass::Protocol,
+                    "response body is not valid JSON",
+                )
+            })?;
+            let parsed = parse_response(body)?;
+            emit_parsed_to_sink(&parsed, sink.as_ref());
+            return Ok(parsed);
+        }
+        let idle_timeout = Duration::from_millis(timeout_ms);
+        let mut accumulator = OpenAiSseAccumulator::default();
+        let mut buffer = Vec::new();
+        let mut done = false;
+
+        while !done {
+            let next_chunk = tokio::time::timeout(idle_timeout, response.chunk())
+                .await
+                .map_err(|_| {
+                    error(
+                        "agent.adapter.transport",
+                        ProtocolErrorClass::Timeout,
+                        "model stream chunk timed out",
+                    )
+                })?
+                .map_err(|err| transport_error(&err))?;
+
+            let Some(chunk) = next_chunk else {
+                break;
+            };
+            buffer.extend_from_slice(&chunk);
+            while let Some(newline_pos) = buffer.iter().position(|&byte| byte == b'\n') {
+                let mut line_bytes = buffer.drain(..=newline_pos).collect::<Vec<u8>>();
+                if line_bytes.last() == Some(&b'\n') {
+                    line_bytes.pop();
+                }
+                if line_bytes.last() == Some(&b'\r') {
+                    line_bytes.pop();
+                }
+                let line = String::from_utf8_lossy(&line_bytes);
+                if accumulator.push_line(&line, &mut |ev| sink(ev))? {
+                    done = true;
+                    break;
+                }
+            }
+        }
+
+        if !done && !buffer.is_empty() {
+            if buffer.last() == Some(&b'\r') {
+                buffer.pop();
+            }
+            let line = String::from_utf8_lossy(&buffer);
+            let _ = accumulator.push_line(&line, &mut |ev| sink(ev))?;
+        }
+
+        accumulator.finish(Some(sink.as_ref()))
+    }
 }
 
 pub(crate) fn install_crypto_provider() {
     mutsuki_agent_sdk::ensure_http_crypto_provider();
+}
+
+fn emit_parsed_to_sink(
+    parsed: &AgentModelGenerateResult,
+    sink: &(dyn Fn(ModelStreamEvent) + Send + Sync),
+) {
+    let mut seq = 0_u64;
+    if let Some(reasoning) = parsed.reasoning.as_deref()
+        && !reasoning.is_empty()
+    {
+        seq += 1;
+        sink(ModelStreamEvent::ReasoningDelta {
+            sequence: seq,
+            text: reasoning.to_owned(),
+        });
+    }
+    if !parsed.message.content.is_empty() {
+        seq += 1;
+        sink(ModelStreamEvent::MessageDelta {
+            sequence: seq,
+            text: parsed.message.content.clone(),
+        });
+    }
+    seq += 1;
+    sink(ModelStreamEvent::Usage {
+        sequence: seq,
+        value: parsed.usage.clone(),
+    });
 }
 
 impl ModelProtocolAdapter for OpenAiCompatibleAdapter {
@@ -187,8 +331,36 @@ impl ModelProtocolAdapter for OpenAiCompatibleAdapter {
     ) -> ModelStreamFuture {
         let adapter = self.clone();
         Box::pin(async move {
-            let body = adapter.request(provider, request, true).await?;
-            parse_sse(body.as_str().unwrap_or_default())
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let events_sink = Arc::clone(&events);
+            let sink: ModelStreamSink = Arc::new(move |event| {
+                events_sink
+                    .lock()
+                    .expect("stream event collector poisoned")
+                    .push(event);
+            });
+            adapter
+                .stream_request_with_sink(provider, request, sink)
+                .await?;
+            let collected = events
+                .lock()
+                .expect("stream event collector poisoned")
+                .clone();
+            Ok(collected)
+        })
+    }
+
+    fn stream_with_sink(
+        &self,
+        provider: ProviderInstanceDescriptor,
+        request: ModelGenerateRequest,
+        sink: ModelStreamSink,
+    ) -> ModelAdapterFuture {
+        let adapter = self.clone();
+        Box::pin(async move {
+            adapter
+                .stream_request_with_sink(provider, request, sink)
+                .await
         })
     }
 }
@@ -390,7 +562,11 @@ fn endpoint(provider: &ProviderInstanceDescriptor) -> Result<Url, ProtocolError>
     Ok(endpoint)
 }
 
-fn payload(value: ModelGenerateRequest, stream: bool) -> Value {
+fn payload(
+    value: ModelGenerateRequest,
+    stream: bool,
+    compatibility: &BTreeMap<String, Value>,
+) -> Value {
     let cache_policy = value.request.cache_policy.as_ref().filter(|p| p.enabled);
     let mut payload = serde_json::Map::from_iter([
         ("model".into(), Value::String(value.request.model)),
@@ -400,6 +576,14 @@ fn payload(value: ModelGenerateRequest, stream: bool) -> Value {
         ),
         ("stream".into(), Value::Bool(stream)),
     ]);
+    if stream
+        && compatibility
+            .get("stream_include_usage")
+            .and_then(Value::as_bool)
+            != Some(false)
+    {
+        payload.insert("stream_options".into(), json!({"include_usage": true}));
+    }
     if let Some(temperature) = value.request.temperature {
         payload.insert("temperature".into(), json!(temperature));
     }
@@ -577,67 +761,89 @@ fn parse_response(body: Value) -> Result<AgentModelGenerateResult, ProtocolError
         .get("content")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let reasoning = message
+        .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
+        .or_else(|| message.get("reasoning_text"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
     let tool_calls = parse_tool_calls(message.get("tool_calls"))?;
-    if content.is_empty() && tool_calls.is_empty() {
+    if content.is_empty() && tool_calls.is_empty() && reasoning.is_none() {
         return Err(error(
             "agent.adapter.invalid_response",
             ProtocolErrorClass::Protocol,
             "response contains neither content nor tool calls",
         ));
     }
-    let stop_reason = match body
-        .pointer("/choices/0/finish_reason")
-        .and_then(Value::as_str)
-    {
-        Some("tool_calls") => AgentModelStopReason::ToolCalls,
-        Some("length") => AgentModelStopReason::Length,
-        Some("content_filter") => AgentModelStopReason::ContentFilter,
-        Some("stop") | None => AgentModelStopReason::Stop,
-        Some(_) => AgentModelStopReason::Other,
-    };
-    let input_tokens = body
-        .pointer("/usage/prompt_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let output_tokens = body
-        .pointer("/usage/completion_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let total_tokens = body
-        .pointer("/usage/total_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
-    let cache_read_tokens = body
-        .pointer("/usage/prompt_tokens_details/cached_tokens")
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            body.pointer("/usage/prompt_cache_hit_tokens")
-                .and_then(Value::as_u64)
-        })
-        .unwrap_or_default();
-    let cache_creation_tokens = body
-        .pointer("/usage/prompt_cache_miss_tokens")
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            body.pointer("/usage/cache_creation_input_tokens")
-                .and_then(Value::as_u64)
-        })
-        .unwrap_or_default();
+    let stop_reason = map_stop_reason(
+        body.pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str),
+        !tool_calls.is_empty(),
+    );
+    let usage = body.get("usage").map(parse_usage_value).unwrap_or_default();
     Ok(AgentModelGenerateResult {
         message: AgentMessage::assistant(content),
+        reasoning,
         stop_reason,
         tool_calls,
-        usage: AgentUsage {
-            input_tokens,
-            output_tokens,
-            total_tokens,
-            cache_read_tokens,
-            cache_creation_tokens,
-        },
+        usage,
         cost_microunits: 0,
         raw: Some(body),
         output_resource: None,
     })
+}
+
+fn map_stop_reason(reason: Option<&str>, has_tool_calls: bool) -> AgentModelStopReason {
+    match reason {
+        Some("tool_calls") => AgentModelStopReason::ToolCalls,
+        Some("length") => AgentModelStopReason::Length,
+        Some("content_filter") => AgentModelStopReason::ContentFilter,
+        Some("stop") | None => {
+            if has_tool_calls {
+                AgentModelStopReason::ToolCalls
+            } else {
+                AgentModelStopReason::Stop
+            }
+        }
+        Some(_) => AgentModelStopReason::Other,
+    }
+}
+
+fn parse_usage_value(usage: &Value) -> AgentUsage {
+    let input_tokens = usage
+        .get("prompt_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let output_tokens = usage
+        .get("completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let total_tokens = usage
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+    let cache_read_tokens = usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+        .unwrap_or_default();
+    let cache_creation_tokens = usage
+        .get("prompt_cache_miss_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            usage
+                .get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or_default();
+    AgentUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+    }
 }
 
 fn parse_tool_calls(value: Option<&Value>) -> Result<Vec<AgentToolCall>, ProtocolError> {
@@ -683,15 +889,42 @@ fn parse_tool_calls(value: Option<&Value>) -> Result<Vec<AgentToolCall>, Protoco
         .collect()
 }
 
-fn parse_sse(body: &str) -> Result<Vec<ModelStreamEvent>, ProtocolError> {
-    let mut events = Vec::new();
-    for (data, sequence) in body
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:").map(str::trim))
-        .zip(1_u64..)
-    {
+#[derive(Default)]
+struct PartialStreamToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Default)]
+struct OpenAiSseAccumulator {
+    sequence: u64,
+    content: String,
+    reasoning: String,
+    tool_calls: BTreeMap<usize, PartialStreamToolCall>,
+    finish_reason: Option<String>,
+    usage: AgentUsage,
+}
+
+impl OpenAiSseAccumulator {
+    fn next_seq(&mut self) -> u64 {
+        self.sequence += 1;
+        self.sequence
+    }
+
+    fn push_line(
+        &mut self,
+        line: &str,
+        sink: &mut dyn FnMut(ModelStreamEvent),
+    ) -> Result<bool, ProtocolError> {
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            return Ok(false);
+        };
+        if data.is_empty() {
+            return Ok(false);
+        }
         if data == "[DONE]" {
-            break;
+            return Ok(true);
         }
         let value: Value = serde_json::from_str(data).map_err(|_| {
             error(
@@ -700,23 +933,167 @@ fn parse_sse(body: &str) -> Result<Vec<ModelStreamEvent>, ProtocolError> {
                 "stream event is not valid JSON",
             )
         })?;
-        if let Some(text) = value
-            .pointer("/choices/0/delta/content")
-            .and_then(Value::as_str)
-        {
-            events.push(ModelStreamEvent::MessageDelta {
-                sequence,
-                text: text.into(),
+        if let Some(choice) = value.pointer("/choices/0") {
+            if let Some(delta) = choice.get("delta") {
+                if let Some(reasoning) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .or_else(|| delta.get("reasoning_text"))
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                {
+                    self.reasoning.push_str(reasoning);
+                    let seq = self.next_seq();
+                    sink(ModelStreamEvent::ReasoningDelta {
+                        sequence: seq,
+                        text: reasoning.to_owned(),
+                    });
+                }
+                if let Some(text) = delta
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                {
+                    self.content.push_str(text);
+                    let seq = self.next_seq();
+                    sink(ModelStreamEvent::MessageDelta {
+                        sequence: seq,
+                        text: text.to_owned(),
+                    });
+                }
+                if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for (fallback_idx, item) in tool_calls.iter().enumerate() {
+                        let idx = item
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .map(|value| value as usize)
+                            .unwrap_or(fallback_idx);
+                        let entry = self.tool_calls.entry(idx).or_default();
+                        if let Some(id) = item.get("id").and_then(Value::as_str)
+                            && !id.is_empty()
+                        {
+                            entry.id = id.to_owned();
+                        }
+                        if let Some(name) = item.pointer("/function/name").and_then(Value::as_str)
+                            && !name.is_empty()
+                        {
+                            entry.name.push_str(name);
+                        }
+                        if let Some(args) =
+                            item.pointer("/function/arguments").and_then(Value::as_str)
+                        {
+                            entry.arguments.push_str(args);
+                        }
+                        let seq = self.next_seq();
+                        sink(ModelStreamEvent::ToolCallDelta {
+                            sequence: seq,
+                            value: item.clone(),
+                        });
+                    }
+                }
+            }
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                self.finish_reason = Some(reason.to_owned());
+            }
+        }
+        if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
+            self.usage = parse_usage_value(usage);
+            let seq = self.next_seq();
+            sink(ModelStreamEvent::Usage {
+                sequence: seq,
+                value: self.usage.clone(),
             });
         }
-        if let Some(reasoning) = value
-            .pointer("/choices/0/delta/reasoning")
-            .and_then(Value::as_str)
-        {
-            events.push(ModelStreamEvent::ReasoningDelta {
-                sequence,
-                text: reasoning.into(),
+        Ok(false)
+    }
+
+    fn finish(
+        mut self,
+        sink: Option<&dyn Fn(ModelStreamEvent)>,
+    ) -> Result<AgentModelGenerateResult, ProtocolError> {
+        let mut tool_calls = Vec::with_capacity(self.tool_calls.len());
+        for (idx, partial) in std::mem::take(&mut self.tool_calls) {
+            let call_id = if partial.id.trim().is_empty() {
+                format!("call_{idx}")
+            } else {
+                partial.id
+            };
+            if partial.name.trim().is_empty() {
+                return Err(error(
+                    "agent.adapter.invalid_stream",
+                    ProtocolErrorClass::Protocol,
+                    "streamed tool call is missing function name",
+                ));
+            }
+            let args_raw = partial.arguments.trim();
+            let input = if args_raw.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(args_raw).map_err(|_| {
+                    error(
+                        "agent.adapter.invalid_stream",
+                        ProtocolErrorClass::Protocol,
+                        "streamed tool call arguments are invalid JSON",
+                    )
+                })?
+            };
+            tool_calls.push(AgentToolCall {
+                call_id,
+                name: partial.name,
+                input,
             });
+        }
+        let reasoning_text = std::mem::take(&mut self.reasoning);
+        let reasoning = (!reasoning_text.is_empty()).then_some(reasoning_text);
+        let content = std::mem::take(&mut self.content);
+        if content.is_empty() && tool_calls.is_empty() && reasoning.is_none() {
+            return Err(error(
+                "agent.adapter.invalid_stream",
+                ProtocolErrorClass::Protocol,
+                "stream ended without content or tool calls",
+            ));
+        }
+        let stop_reason = map_stop_reason(self.finish_reason.as_deref(), !tool_calls.is_empty());
+        let result = AgentModelGenerateResult {
+            message: AgentMessage::assistant(content),
+            reasoning: reasoning.clone(),
+            stop_reason: stop_reason.clone(),
+            tool_calls: tool_calls.clone(),
+            usage: self.usage.clone(),
+            cost_microunits: 0,
+            raw: None,
+            output_resource: None,
+        };
+        if let Some(sink) = sink {
+            let seq = self.next_seq();
+            sink(ModelStreamEvent::Completed {
+                sequence: seq,
+                result: Box::new(AgentModelStreamResult {
+                    stream: mutsuki_agent_sdk::stream_resource_ref(
+                        PLUGIN_ID,
+                        format!("stream-{seq}"),
+                    ),
+                    message: result.message.clone(),
+                    reasoning,
+                    stop_reason,
+                    tool_calls,
+                    usage: result.usage.clone(),
+                    cost_microunits: 0,
+                }),
+            });
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+fn parse_sse(body: &str) -> Result<Vec<ModelStreamEvent>, ProtocolError> {
+    let mut events = Vec::new();
+    let mut accumulator = OpenAiSseAccumulator::default();
+    for line in body.lines() {
+        let done = accumulator.push_line(line, &mut |event| events.push(event))?;
+        if done {
+            break;
         }
     }
     Ok(events)
@@ -894,6 +1271,8 @@ mod tests {
                 result_protocol_id: None,
                 result_context: None,
                 session_id: None,
+                turn_id: None,
+                tools: Vec::new(),
                 cache_policy: None,
             },
             tools: vec![tool],
@@ -1256,7 +1635,7 @@ mod tests {
             AgentToolDescriptor::new("z_tool", "test.z@1", "z"),
             AgentToolDescriptor::new("a_tool", "test.a@1", "a"),
         ];
-        let body = payload(req, false);
+        let body = payload(req, false, &BTreeMap::new());
         assert_eq!(body["prompt_cache_key"], "lilia:sess-42");
         assert_eq!(body["tools"][0]["function"]["name"], "a_tool");
         assert_eq!(body["tools"][1]["function"]["name"], "z_tool");
@@ -1287,5 +1666,110 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(openai.usage.cache_read_tokens, 75);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_with_sink_delivers_incremental_chunks_reasoning_tool_calls_and_usage() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (first_received_tx, first_received_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut bytes = [0_u8; 16_384];
+            let read = stream.read(&mut bytes).unwrap();
+            let req_text = String::from_utf8_lossy(&bytes[..read]);
+            assert!(!req_text.to_ascii_lowercase().contains("authorization:"));
+            assert!(req_text.contains("\"stream\":true"));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let write_chunk = |stream: &mut std::net::TcpStream, body: &str| {
+                write!(stream, "{:X}\r\n{body}\r\n", body.len()).unwrap();
+                stream.flush().unwrap();
+            };
+            // Send reasoning + first UTF-8 split text chunk before pausing
+            write_chunk(
+                &mut stream,
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think \"}}]}\n\n",
+            );
+            write_chunk(
+                &mut stream,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+            );
+            first_received_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("client must receive incremental chunk before stream closes");
+            write_chunk(
+                &mut stream,
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"text\\\":\"}}]}}]}\n\n",
+            );
+            write_chunk(
+                &mut stream,
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"ok\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            );
+            write_chunk(
+                &mut stream,
+                "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"prompt_cache_hit_tokens\":8,\"prompt_cache_miss_tokens\":2}}\n\n",
+            );
+            write_chunk(&mut stream, "data: [DONE]\n\n");
+            stream.write_all(b"0\r\n\r\n").unwrap();
+            stream.flush().unwrap();
+        });
+
+        let adapter =
+            OpenAiCompatibleAdapter::new(descriptor(), Arc::new(TestCredentials)).unwrap();
+        let mut keyless_provider = provider(format!("http://{address}/v1"));
+        keyless_provider.credential.credential_id = String::new();
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_for_sink = Arc::clone(&events);
+        let signaled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signaled_for_sink = Arc::clone(&signaled);
+        let sink: ModelStreamSink = Arc::new(move |event| {
+            if matches!(&event, ModelStreamEvent::MessageDelta { text, .. } if text == "你好")
+                && !signaled_for_sink.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = first_received_tx.send(());
+            }
+            events_for_sink.lock().unwrap().push(event);
+        });
+
+        let result = adapter
+            .stream_with_sink(keyless_provider, request(), sink)
+            .await
+            .unwrap();
+        assert_eq!(result.message.content, "你好");
+        assert_eq!(result.reasoning.as_deref(), Some("think "));
+        assert_eq!(result.stop_reason, AgentModelStopReason::ToolCalls);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].call_id, "call_1");
+        assert_eq!(result.tool_calls[0].name, "echo");
+        assert_eq!(result.tool_calls[0].input, json!({"text": "ok"}));
+        assert_eq!(result.usage.cache_read_tokens, 8);
+        assert_eq!(result.usage.cache_creation_tokens, 2);
+        let collected = events.lock().unwrap();
+        assert!(
+            collected
+                .iter()
+                .any(|e| matches!(e, ModelStreamEvent::ReasoningDelta { .. }))
+        );
+        assert!(
+            collected
+                .iter()
+                .any(|e| matches!(e, ModelStreamEvent::MessageDelta { .. }))
+        );
+        assert!(
+            collected
+                .iter()
+                .any(|e| matches!(e, ModelStreamEvent::ToolCallDelta { .. }))
+        );
+        assert!(
+            collected
+                .iter()
+                .any(|e| matches!(e, ModelStreamEvent::Completed { .. }))
+        );
+        server.join().unwrap();
     }
 }

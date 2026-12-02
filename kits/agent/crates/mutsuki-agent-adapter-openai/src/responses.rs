@@ -404,6 +404,7 @@ fn parse_responses_body(body: Value) -> Result<AgentModelGenerateResult, Protoco
         .unwrap_or_default();
     Ok(AgentModelGenerateResult {
         message: AgentMessage::assistant(text),
+        reasoning: None,
         stop_reason,
         tool_calls,
         usage: AgentUsage {
@@ -524,6 +525,8 @@ mod tests {
                 result_protocol_id: None,
                 result_context: None,
                 session_id: None,
+                turn_id: None,
+                tools: Vec::new(),
                 cache_policy: None,
             },
             tools: vec![tool],

@@ -937,6 +937,8 @@ fn next_edit_generate_request(
         result_protocol_id: None,
         result_context: None,
         session_id: None,
+        turn_id: None,
+        tools: Vec::new(),
         cache_policy: None,
     }))
 }
@@ -1188,6 +1190,7 @@ mod tests {
                     message: AgentMessage::assistant(
                         r#"{"reason":"complete the function","confidence":0.91,"edits":[{"uri":"file:///workspace/main.rs","start":{"line":0,"character":11},"end":{"line":0,"character":11},"new_text":" println!(\"hi\");"}]}"#,
                     ),
+                    reasoning: None,
                     stop_reason: AgentModelStopReason::Stop,
                     tool_calls: Vec::new(),
                     usage: AgentUsage::default(),

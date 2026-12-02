@@ -37,6 +37,7 @@ impl ModelProvider for MockModelProvider {
         let output_tokens = content.len() as u64;
         Ok(AgentModelGenerateResult {
             message: AgentMessage::assistant(content),
+            reasoning: None,
             stop_reason: AgentModelStopReason::Stop,
             tool_calls: Vec::new(),
             usage: AgentUsage::new(input_tokens, output_tokens),

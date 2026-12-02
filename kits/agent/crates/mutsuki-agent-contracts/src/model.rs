@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{AgentMessage, AgentToolCall, AgentUsage, ContextCachePolicy, ResourceRef};
+use crate::{
+    AgentMessage, AgentToolCall, AgentToolDescriptor, AgentUsage, ContextCachePolicy, ResourceRef,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +35,10 @@ pub struct AgentModelGenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<AgentToolDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_policy: Option<ContextCachePolicy>,
 }
 
@@ -49,6 +55,8 @@ impl AgentModelGenerateRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentModelGenerateResult {
     pub message: AgentMessage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
     #[serde(default)]
     pub stop_reason: AgentModelStopReason,
     #[serde(default)]
@@ -75,6 +83,8 @@ pub struct AgentModelStreamResult {
     /// ResourceRef for large payloads; loops must not resume on an empty message.
     #[serde(default = "default_stream_message")]
     pub message: AgentMessage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
     #[serde(default)]
     pub stop_reason: AgentModelStopReason,
     #[serde(default)]

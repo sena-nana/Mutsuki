@@ -65,6 +65,8 @@ pub(crate) fn build_model_generate_request(
     usage: &AgentUsage,
     request: &AgentRunRequest,
     profile: Option<&AgentRuntimeProfile>,
+    turn_id: &str,
+    tools: Vec<AgentToolDescriptor>,
 ) -> AgentModelGenerateRequest {
     AgentModelGenerateRequest {
         model: model.to_owned(),
@@ -78,6 +80,8 @@ pub(crate) fn build_model_generate_request(
         result_protocol_id: None,
         result_context: None,
         session_id: request.session_id.clone(),
+        turn_id: Some(turn_id.to_owned()),
+        tools,
         cache_policy: cache_policy_for_profile(profile),
     }
 }
@@ -896,6 +900,8 @@ mod tests {
             &AgentUsage::default(),
             &request,
             Some(&profile),
+            "turn-test",
+            Vec::new(),
         );
         assert_eq!(
             generated.cache_policy,
@@ -910,6 +916,8 @@ mod tests {
             &AgentUsage::default(),
             &request,
             Some(&profile),
+            "turn-test",
+            Vec::new(),
         );
         assert_eq!(disabled.cache_policy, None);
     }

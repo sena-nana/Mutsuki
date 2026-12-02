@@ -19,12 +19,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mutsuki_agent_adapter_api::{
-    CredentialBroker, ModelAdapterFuture, ModelProtocolAdapter, ModelStreamFuture,
+    CredentialBroker, ModelAdapterFuture, ModelProtocolAdapter, ModelStreamFuture, ModelStreamSink,
 };
 use mutsuki_agent_contracts::{
-    AgentMessage, AgentModelGenerateResult, AgentModelStopReason, AgentRole, AgentToolCall,
-    AgentToolResultMetadata, AgentUsage, ModelCapability, ModelGenerateRequest,
-    ModelProtocolAdapterDescriptor, ProtocolError, ProtocolErrorClass, ProviderInstanceDescriptor,
+    AgentMessage, AgentModelGenerateResult, AgentModelStopReason, AgentModelStreamResult,
+    AgentRole, AgentToolCall, AgentToolResultMetadata, AgentUsage, ModelCapability,
+    ModelGenerateRequest, ModelProtocolAdapterDescriptor, ModelStreamEvent, ProtocolError,
+    ProtocolErrorClass, ProviderInstanceDescriptor,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -74,20 +75,22 @@ impl AnthropicMessagesAdapter {
             runner_id: RUNNER_ID.into(),
             capability: ModelCapability {
                 context_window: 200_000,
-                streaming: false,
+                streaming: true,
                 tools: true,
                 structured_output: false,
+                reasoning: true,
                 ..ModelCapability::default()
             },
         }
     }
 
-    async fn request(
+    async fn send_request(
         &self,
-        provider: ProviderInstanceDescriptor,
+        provider: &ProviderInstanceDescriptor,
         request: ModelGenerateRequest,
-    ) -> Result<Value, ProtocolError> {
-        let endpoint = messages_endpoint(&provider)?;
+        stream: bool,
+    ) -> Result<(reqwest::Response, u64), ProtocolError> {
+        let endpoint = messages_endpoint(provider)?;
         let credential = self
             .credentials
             .resolve(provider.credential.clone())
@@ -103,7 +106,7 @@ impl AnthropicMessagesAdapter {
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .min(3);
-        let payload = messages_payload(request)?;
+        let payload = messages_payload_with_stream(request, stream)?;
         for attempt in 0..=retries {
             let mut builder = self
                 .client
@@ -111,20 +114,34 @@ impl AnthropicMessagesAdapter {
                 .header("x-api-key", credential.expose_secret())
                 .header("anthropic-version", ANTHROPIC_VERSION)
                 .header("content-type", "application/json")
-                .timeout(Duration::from_millis(timeout_ms))
                 .json(&payload);
+            if !stream {
+                builder = builder.timeout(Duration::from_millis(timeout_ms));
+            }
             for (name, value) in &provider.headers {
                 builder = builder.header(name, value);
             }
-            match builder.send().await {
+            let sent = if stream {
+                match tokio::time::timeout(Duration::from_millis(timeout_ms), builder.send()).await
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        if attempt < retries {
+                            continue;
+                        }
+                        return Err(error(
+                            "agent.adapter.transport",
+                            ProtocolErrorClass::Timeout,
+                            "model request timed out",
+                        ));
+                    }
+                }
+            } else {
+                builder.send().await
+            };
+            match sent {
                 Ok(response) if response.status().is_success() => {
-                    return response.json().await.map_err(|_| {
-                        error(
-                            "agent.adapter.invalid_response",
-                            ProtocolErrorClass::Protocol,
-                            "response body is not valid JSON",
-                        )
-                    });
+                    return Ok((response, timeout_ms));
                 }
                 Ok(response)
                     if retryable_status(response.status().as_u16()) && attempt < retries =>
@@ -143,6 +160,128 @@ impl AnthropicMessagesAdapter {
             ProtocolErrorClass::Retryable,
             "model request retry budget was exhausted",
         ))
+    }
+
+    async fn request(
+        &self,
+        provider: ProviderInstanceDescriptor,
+        request: ModelGenerateRequest,
+    ) -> Result<Value, ProtocolError> {
+        let (response, _) = self.send_request(&provider, request, false).await?;
+        response.json().await.map_err(|_| {
+            error(
+                "agent.adapter.invalid_response",
+                ProtocolErrorClass::Protocol,
+                "response body is not valid JSON",
+            )
+        })
+    }
+
+    async fn stream_request_with_sink(
+        &self,
+        provider: ProviderInstanceDescriptor,
+        request: ModelGenerateRequest,
+        sink: ModelStreamSink,
+    ) -> Result<AgentModelGenerateResult, ProtocolError> {
+        let (mut response, timeout_ms) = self.send_request(&provider, request, true).await?;
+        let is_json = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+        if is_json {
+            let body: Value = response.json().await.map_err(|_| {
+                error(
+                    "agent.adapter.invalid_response",
+                    ProtocolErrorClass::Protocol,
+                    "response body is not valid JSON",
+                )
+            })?;
+            let parsed = parse_messages_response(body)?;
+            let mut seq = 0_u64;
+            if let Some(reasoning) = parsed.reasoning.as_deref()
+                && !reasoning.is_empty()
+            {
+                seq += 1;
+                sink(ModelStreamEvent::ReasoningDelta {
+                    sequence: seq,
+                    text: reasoning.to_owned(),
+                });
+            }
+            if !parsed.message.content.is_empty() {
+                seq += 1;
+                sink(ModelStreamEvent::MessageDelta {
+                    sequence: seq,
+                    text: parsed.message.content.clone(),
+                });
+            }
+            seq += 1;
+            sink(ModelStreamEvent::Usage {
+                sequence: seq,
+                value: parsed.usage.clone(),
+            });
+            return Ok(parsed);
+        }
+        let idle_timeout = Duration::from_millis(timeout_ms);
+        let mut accumulator = AnthropicSseAccumulator::default();
+        let mut buffer = Vec::new();
+        let mut current_event: Option<String> = None;
+        let mut done = false;
+
+        while !done {
+            let next_chunk = tokio::time::timeout(idle_timeout, response.chunk())
+                .await
+                .map_err(|_| {
+                    error(
+                        "agent.adapter.transport",
+                        ProtocolErrorClass::Timeout,
+                        "model stream chunk timed out",
+                    )
+                })?
+                .map_err(|err| transport_error(&err))?;
+
+            let Some(chunk) = next_chunk else {
+                break;
+            };
+            buffer.extend_from_slice(&chunk);
+            while let Some(newline_pos) = buffer.iter().position(|&byte| byte == b'\n') {
+                let mut line_bytes = buffer.drain(..=newline_pos).collect::<Vec<u8>>();
+                if line_bytes.last() == Some(&b'\n') {
+                    line_bytes.pop();
+                }
+                if line_bytes.last() == Some(&b'\r') {
+                    line_bytes.pop();
+                }
+                let line = String::from_utf8_lossy(&line_bytes);
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    current_event = None;
+                    continue;
+                }
+                if let Some(ev) = trimmed.strip_prefix("event:").map(str::trim) {
+                    current_event = Some(ev.to_owned());
+                    continue;
+                }
+                if let Some(data) = trimmed.strip_prefix("data:").map(str::trim) {
+                    if accumulator.push_data(current_event.as_deref(), data, sink.as_ref())? {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !done && !buffer.is_empty() {
+            if buffer.last() == Some(&b'\r') {
+                buffer.pop();
+            }
+            let line = String::from_utf8_lossy(&buffer);
+            if let Some(data) = line.trim().strip_prefix("data:").map(str::trim) {
+                let _ = accumulator.push_data(current_event.as_deref(), data, sink.as_ref())?;
+            }
+        }
+
+        accumulator.finish(sink.as_ref())
     }
 }
 
@@ -165,15 +304,41 @@ impl ModelProtocolAdapter for AnthropicMessagesAdapter {
 
     fn stream(
         &self,
-        _provider: ProviderInstanceDescriptor,
-        _request: ModelGenerateRequest,
+        provider: ProviderInstanceDescriptor,
+        request: ModelGenerateRequest,
     ) -> ModelStreamFuture {
-        Box::pin(async {
-            Err(error(
-                "agent.adapter.streaming_unsupported",
-                ProtocolErrorClass::NonRetryable,
-                "anthropic messages adapter is generate-only in this slice",
-            ))
+        let adapter = self.clone();
+        Box::pin(async move {
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let events_sink = Arc::clone(&events);
+            let sink: ModelStreamSink = Arc::new(move |event| {
+                events_sink
+                    .lock()
+                    .expect("stream event collector poisoned")
+                    .push(event);
+            });
+            adapter
+                .stream_request_with_sink(provider, request, sink)
+                .await?;
+            let collected = events
+                .lock()
+                .expect("stream event collector poisoned")
+                .clone();
+            Ok(collected)
+        })
+    }
+
+    fn stream_with_sink(
+        &self,
+        provider: ProviderInstanceDescriptor,
+        request: ModelGenerateRequest,
+        sink: ModelStreamSink,
+    ) -> ModelAdapterFuture {
+        let adapter = self.clone();
+        Box::pin(async move {
+            adapter
+                .stream_request_with_sink(provider, request, sink)
+                .await
         })
     }
 }
@@ -199,9 +364,10 @@ pub fn provider_descriptor(
         model.to_string(),
         ModelCapability {
             context_window: 200_000,
-            streaming: false,
+            streaming: true,
             tools: true,
             structured_output: false,
+            reasoning: true,
             ..ModelCapability::default()
         },
     );
@@ -246,7 +412,15 @@ fn messages_endpoint(provider: &ProviderInstanceDescriptor) -> Result<String, Pr
     }
 }
 
+#[cfg(test)]
 fn messages_payload(value: ModelGenerateRequest) -> Result<Value, ProtocolError> {
+    messages_payload_with_stream(value, false)
+}
+
+fn messages_payload_with_stream(
+    value: ModelGenerateRequest,
+    stream: bool,
+) -> Result<Value, ProtocolError> {
     let mut messages = Vec::new();
     let mut tool_uses = BTreeSet::new();
     let mut tool_results = BTreeSet::new();
@@ -338,6 +512,9 @@ fn messages_payload(value: ModelGenerateRequest) -> Result<Value, ProtocolError>
         "max_tokens": value.request.max_output_tokens.unwrap_or(1024),
         "messages": messages,
     });
+    if stream {
+        payload["stream"] = Value::Bool(true);
+    }
     let cache_policy = value.request.cache_policy.as_ref().filter(|p| p.enabled);
     let system_messages: Vec<&str> = value
         .request
@@ -475,6 +652,7 @@ fn parse_messages_response(body: Value) -> Result<AgentModelGenerateResult, Prot
             )
         })?;
     let mut text = String::new();
+    let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
     let mut tool_call_ids = BTreeSet::new();
     for block in content {
@@ -482,6 +660,11 @@ fn parse_messages_response(body: Value) -> Result<AgentModelGenerateResult, Prot
             Some("text") => {
                 if let Some(chunk) = block.get("text").and_then(Value::as_str) {
                     text.push_str(chunk);
+                }
+            }
+            Some("thinking") => {
+                if let Some(chunk) = block.get("thinking").and_then(Value::as_str) {
+                    reasoning.push_str(chunk);
                 }
             }
             Some("tool_use") => {
@@ -573,6 +756,7 @@ fn parse_messages_response(body: Value) -> Result<AgentModelGenerateResult, Prot
         .unwrap_or(0);
     Ok(AgentModelGenerateResult {
         message: AgentMessage::assistant(text),
+        reasoning: (!reasoning.is_empty()).then_some(reasoning),
         stop_reason,
         tool_calls,
         usage: AgentUsage::with_cache(
@@ -585,6 +769,307 @@ fn parse_messages_response(body: Value) -> Result<AgentModelGenerateResult, Prot
         raw: Some(body),
         output_resource: None,
     })
+}
+
+#[derive(Clone, Debug)]
+enum AnthropicBlockState {
+    Text,
+    Thinking,
+    ToolUse {
+        id: String,
+        name: String,
+        partial_json: String,
+    },
+    Other,
+}
+
+#[derive(Default)]
+struct AnthropicSseAccumulator {
+    sequence: u64,
+    text: String,
+    thinking: String,
+    blocks: BTreeMap<usize, AnthropicBlockState>,
+    tool_calls: Vec<AgentToolCall>,
+    tool_call_ids: BTreeSet<String>,
+    stop_reason: Option<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+}
+
+impl AnthropicSseAccumulator {
+    fn next_seq(&mut self) -> u64 {
+        self.sequence += 1;
+        self.sequence
+    }
+
+    fn push_data(
+        &mut self,
+        event_hint: Option<&str>,
+        data: &str,
+        sink: &dyn Fn(ModelStreamEvent),
+    ) -> Result<bool, ProtocolError> {
+        if data.is_empty() || data == "[DONE]" {
+            return Ok(data == "[DONE]");
+        }
+        let value: Value = serde_json::from_str(data).map_err(|_| {
+            error(
+                "agent.adapter.invalid_stream",
+                ProtocolErrorClass::Protocol,
+                "anthropic stream event is not valid JSON",
+            )
+        })?;
+        let event_type = value
+            .get("type")
+            .and_then(Value::as_str)
+            .or(event_hint)
+            .unwrap_or_default();
+
+        match event_type {
+            "ping" => {}
+            "message_start" => {
+                if let Some(usage) = value.pointer("/message/usage") {
+                    self.input_tokens = usage
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.input_tokens);
+                    self.cache_read_tokens = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.cache_read_tokens);
+                    self.cache_creation_tokens = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.cache_creation_tokens);
+                }
+            }
+            "content_block_start" => {
+                let idx = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let block = value.get("content_block").unwrap_or(&Value::Null);
+                let state = match block.get("type").and_then(Value::as_str) {
+                    Some("text") => AnthropicBlockState::Text,
+                    Some("thinking") => AnthropicBlockState::Thinking,
+                    Some("tool_use") => {
+                        let id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        AnthropicBlockState::ToolUse {
+                            id,
+                            name,
+                            partial_json: String::new(),
+                        }
+                    }
+                    _ => AnthropicBlockState::Other,
+                };
+                self.blocks.insert(idx, state);
+            }
+            "content_block_delta" => {
+                let idx = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let delta = value.get("delta").unwrap_or(&Value::Null);
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(chunk) = delta
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.text.push_str(chunk);
+                            let seq = self.next_seq();
+                            sink(ModelStreamEvent::MessageDelta {
+                                sequence: seq,
+                                text: chunk.to_owned(),
+                            });
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(chunk) = delta
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.thinking.push_str(chunk);
+                            let seq = self.next_seq();
+                            sink(ModelStreamEvent::ReasoningDelta {
+                                sequence: seq,
+                                text: chunk.to_owned(),
+                            });
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
+                            if let Some(AnthropicBlockState::ToolUse { partial_json, .. }) =
+                                self.blocks.get_mut(&idx)
+                            {
+                                partial_json.push_str(partial);
+                            }
+                            let seq = self.next_seq();
+                            sink(ModelStreamEvent::ToolCallDelta {
+                                sequence: seq,
+                                value: delta.clone(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let idx = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if let Some(AnthropicBlockState::ToolUse {
+                    id,
+                    name,
+                    partial_json,
+                }) = self.blocks.remove(&idx)
+                {
+                    if id.trim().is_empty() || name.trim().is_empty() {
+                        return Err(error(
+                            "agent.adapter.invalid_stream",
+                            ProtocolErrorClass::Protocol,
+                            "streamed tool_use block is missing id or name",
+                        ));
+                    }
+                    if !self.tool_call_ids.insert(id.clone()) {
+                        return Err(error(
+                            "agent.adapter.invalid_stream",
+                            ProtocolErrorClass::Protocol,
+                            "streamed tool_use ids must be unique",
+                        ));
+                    }
+                    let trimmed = partial_json.trim();
+                    let input: Value = if trimmed.is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str(trimmed).map_err(|_| {
+                            error(
+                                "agent.adapter.invalid_stream",
+                                ProtocolErrorClass::Protocol,
+                                "streamed tool_use partial_json is invalid JSON",
+                            )
+                        })?
+                    };
+                    if !input.is_object() {
+                        return Err(error(
+                            "agent.adapter.invalid_stream",
+                            ProtocolErrorClass::Protocol,
+                            "streamed tool_use input must be an object",
+                        ));
+                    }
+                    self.tool_calls.push(AgentToolCall {
+                        call_id: id,
+                        name,
+                        input,
+                    });
+                }
+            }
+            "message_delta" => {
+                if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    self.stop_reason = Some(reason.to_owned());
+                }
+                if let Some(out) = value
+                    .pointer("/usage/output_tokens")
+                    .and_then(Value::as_u64)
+                {
+                    self.output_tokens = out;
+                }
+            }
+            "message_stop" => {
+                return Ok(true);
+            }
+            "error" => {
+                let msg = value
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("anthropic stream returned error");
+                let err = error(
+                    "agent.adapter.stream_error",
+                    ProtocolErrorClass::Protocol,
+                    msg,
+                );
+                let seq = self.next_seq();
+                sink(ModelStreamEvent::Failed {
+                    sequence: seq,
+                    error: err.clone(),
+                });
+                return Err(err);
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    fn finish(
+        mut self,
+        sink: &dyn Fn(ModelStreamEvent),
+    ) -> Result<AgentModelGenerateResult, ProtocolError> {
+        let thinking = std::mem::take(&mut self.thinking);
+        let reasoning = (!thinking.is_empty()).then_some(thinking);
+        let text = std::mem::take(&mut self.text);
+        if text.is_empty() && self.tool_calls.is_empty() && reasoning.is_none() {
+            return Err(error(
+                "agent.adapter.invalid_stream",
+                ProtocolErrorClass::Protocol,
+                "anthropic stream ended without text or tool_use blocks",
+            ));
+        }
+        let stop_reason = match self.stop_reason.as_deref() {
+            Some("tool_use") => AgentModelStopReason::ToolCalls,
+            Some("max_tokens") => AgentModelStopReason::Length,
+            Some("end_turn") | None => {
+                if self.tool_calls.is_empty() {
+                    AgentModelStopReason::Stop
+                } else {
+                    AgentModelStopReason::ToolCalls
+                }
+            }
+            Some(_) => AgentModelStopReason::Other,
+        };
+        let usage = AgentUsage::with_cache(
+            self.input_tokens,
+            self.output_tokens,
+            self.cache_read_tokens,
+            self.cache_creation_tokens,
+        );
+        let usage_seq = self.next_seq();
+        sink(ModelStreamEvent::Usage {
+            sequence: usage_seq,
+            value: usage.clone(),
+        });
+        let tool_calls = std::mem::take(&mut self.tool_calls);
+        let result = AgentModelGenerateResult {
+            message: AgentMessage::assistant(text),
+            reasoning: reasoning.clone(),
+            stop_reason: stop_reason.clone(),
+            tool_calls: tool_calls.clone(),
+            usage: usage.clone(),
+            cost_microunits: 0,
+            raw: None,
+            output_resource: None,
+        };
+        let done_seq = self.next_seq();
+        sink(ModelStreamEvent::Completed {
+            sequence: done_seq,
+            result: Box::new(AgentModelStreamResult {
+                stream: mutsuki_agent_sdk::stream_resource_ref(
+                    "mutsuki.agent.adapter.anthropic",
+                    format!("stream-{done_seq}"),
+                ),
+                message: result.message.clone(),
+                reasoning,
+                stop_reason,
+                tool_calls,
+                usage,
+                cost_microunits: 0,
+            }),
+        });
+        Ok(result)
+    }
 }
 
 fn retryable_status(status: u16) -> bool {
@@ -671,6 +1156,8 @@ mod tests {
                 result_protocol_id: None,
                 result_context: None,
                 session_id: None,
+                turn_id: None,
+                tools: Vec::new(),
                 cache_policy: None,
             },
             tools: Vec::new(),
@@ -816,6 +1303,8 @@ mod tests {
                 result_protocol_id: None,
                 result_context: None,
                 session_id: None,
+                turn_id: None,
+                tools: Vec::new(),
                 cache_policy: None,
             },
             tools: Vec::new(),
@@ -947,6 +1436,8 @@ mod tests {
                         result_protocol_id: None,
                         result_context: None,
                         session_id: None,
+                        turn_id: None,
+                        tools: Vec::new(),
                         cache_policy: None,
                     },
                     tools: vec![tool],
@@ -1106,6 +1597,8 @@ mod tests {
                         result_protocol_id: None,
                         result_context: None,
                         session_id: None,
+                        turn_id: None,
+                        tools: Vec::new(),
                         cache_policy: None,
                     },
                     tools: Vec::new(),
@@ -1161,5 +1654,143 @@ mod tests {
         assert_eq!(parsed.usage.cache_read_tokens, 80);
         assert_eq!(parsed.usage.cache_creation_tokens, 20);
         assert_eq!(parsed.usage.cache_hit_ratio(), Some(0.8));
+    }
+
+    #[test]
+    fn loopback_messages_stream_with_sink_emits_thinking_text_tool_use_and_cache_usage() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_json_request(&mut stream);
+            assert_eq!(req["stream"], true);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let write_chunk = |stream: &mut TcpStream, body: &str| {
+                write!(stream, "{:X}\r\n{body}\r\n", body.len()).unwrap();
+                stream.flush().unwrap();
+            };
+            write_chunk(
+                &mut stream,
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":40,\"cache_creation_input_tokens\":10}}}\n\n",
+            );
+            write_chunk(
+                &mut stream,
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n",
+            );
+            write_chunk(
+                &mut stream,
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan \"}}\n\n",
+            );
+            write_chunk(
+                &mut stream,
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            );
+            write_chunk(
+                &mut stream,
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\"}}\n\n",
+            );
+            write_chunk(
+                &mut stream,
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
+            );
+            first_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("client must receive text_delta before stream finishes");
+            write_chunk(
+                &mut stream,
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            );
+            write_chunk(
+                &mut stream,
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"echo\"}}\n\n",
+            );
+            write_chunk(
+                &mut stream,
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"x\\\":1}\"}}\n\n",
+            );
+            write_chunk(
+                &mut stream,
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+            );
+            write_chunk(
+                &mut stream,
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":15}}\n\n",
+            );
+            write_chunk(
+                &mut stream,
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            );
+            stream.write_all(b"0\r\n\r\n").unwrap();
+            stream.flush().unwrap();
+        });
+
+        let adapter = AnthropicMessagesAdapter::new(
+            AnthropicMessagesAdapter::default_descriptor(),
+            Arc::new(StaticCredentials),
+        )
+        .unwrap();
+        let provider = provider_descriptor(
+            "anthropic-console",
+            &format!("http://{address}"),
+            CredentialRef {
+                credential_id: "cred".into(),
+                revision: 1,
+            },
+            DEFAULT_MODEL,
+        );
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let signaled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signaled_sink = Arc::clone(&signaled);
+        let sink: ModelStreamSink = Arc::new(move |event| {
+            if matches!(&event, ModelStreamEvent::MessageDelta { text, .. } if text == "hello")
+                && !signaled_sink.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = first_tx.send(());
+            }
+            events_sink.lock().unwrap().push(event);
+        });
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(adapter.stream_with_sink(
+                provider,
+                model_request(vec![AgentMessage::user("hi")]),
+                sink,
+            ))
+            .unwrap();
+        assert_eq!(result.message.content, "hello");
+        assert_eq!(result.reasoning.as_deref(), Some("plan "));
+        assert_eq!(result.stop_reason, AgentModelStopReason::ToolCalls);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].call_id, "toolu_1");
+        assert_eq!(result.tool_calls[0].input, json!({"x": 1}));
+        assert_eq!(result.usage.input_tokens, 50);
+        assert_eq!(result.usage.output_tokens, 15);
+        assert_eq!(result.usage.cache_read_tokens, 40);
+        assert_eq!(result.usage.cache_creation_tokens, 10);
+        let collected = events.lock().unwrap();
+        assert!(
+            collected
+                .iter()
+                .any(|e| matches!(e, ModelStreamEvent::ReasoningDelta { .. }))
+        );
+        assert!(
+            collected
+                .iter()
+                .any(|e| matches!(e, ModelStreamEvent::MessageDelta { .. }))
+        );
+        assert!(
+            collected
+                .iter()
+                .any(|e| matches!(e, ModelStreamEvent::Completed { .. }))
+        );
+        server.join().unwrap();
     }
 }

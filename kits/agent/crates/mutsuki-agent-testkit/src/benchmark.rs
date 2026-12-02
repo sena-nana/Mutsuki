@@ -118,6 +118,7 @@ impl ModelProvider for BenchmarkModelProvider {
         let output_tokens = content.len() as u64;
         Ok(AgentModelGenerateResult {
             message: AgentMessage::assistant(content),
+            reasoning: None,
             stop_reason: if tool_calls.is_empty() {
                 AgentModelStopReason::Stop
             } else {
@@ -202,6 +203,8 @@ mod tests {
             result_protocol_id: None,
             result_context: None,
             session_id: None,
+            turn_id: None,
+            tools: Vec::new(),
             cache_policy: None,
         }
     }

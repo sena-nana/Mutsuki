@@ -691,6 +691,15 @@ async fn execute_run(
                 "model step started",
             )
             .await?;
+        let tool_list_outcome = ctx
+            .call::<AgentToolListProtocol>(AgentToolListRequest {
+                profile_id: Some(request.profile_id.clone()),
+            })
+            .await
+            .map_err(runtime_agent_error)?;
+        let listed_tools: AgentToolListResult =
+            completed_output(PLUGIN_ID, ctx.task_id(), tool_list_outcome)
+                .map_err(runtime_agent_error)?;
         let model_request = build_model_generate_request(
             &model,
             &model_messages,
@@ -698,6 +707,8 @@ async fn execute_run(
             &usage,
             request,
             profile.as_ref(),
+            events.turn_id(),
+            listed_tools.tools,
         );
         let generated = if request.stream {
             let outcome = ctx
@@ -715,6 +726,7 @@ async fn execute_run(
             });
             AgentModelGenerateResult {
                 message: streamed.message,
+                reasoning: streamed.reasoning,
                 stop_reason: streamed.stop_reason,
                 tool_calls: streamed.tool_calls,
                 usage: streamed.usage,
@@ -739,6 +751,19 @@ async fn execute_run(
             });
             generated
         };
+        if let Some(reasoning) = generated.reasoning.as_deref()
+            && !reasoning.is_empty()
+        {
+            events
+                .emit(
+                    AgentEvent::ReasoningDelta {
+                        turn_id: events.turn_id().to_string(),
+                        text: reasoning.to_owned(),
+                    },
+                    "model reasoning recorded",
+                )
+                .await?;
+        }
         events
             .emit(
                 AgentEvent::StepState {

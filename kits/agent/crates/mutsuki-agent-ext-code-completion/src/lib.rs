@@ -512,6 +512,8 @@ impl CodeCompletionService {
                 result_context: None,
                 // Explicitly no Agent session.
                 session_id: None,
+                turn_id: None,
+                tools: Vec::new(),
                 cache_policy: None,
             },
             // Explicitly no tools.
@@ -834,6 +836,7 @@ impl ModelProtocolAdapter for DeterministicCompletionAdapter {
             };
             Ok(mutsuki_agent_contracts::AgentModelGenerateResult {
                 message: AgentMessage::assistant(insert),
+                reasoning: None,
                 stop_reason: mutsuki_agent_contracts::AgentModelStopReason::Stop,
                 tool_calls: Vec::new(),
                 usage: mutsuki_agent_contracts::AgentUsage::new(user.len() as u64, 8),

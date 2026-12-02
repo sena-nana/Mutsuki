@@ -26,6 +26,7 @@ pub type ModelAdapterFuture =
     Pin<Box<dyn Future<Output = Result<ModelGenerateResult, ProtocolError>> + Send + 'static>>;
 pub type ModelStreamFuture =
     Pin<Box<dyn Future<Output = Result<Vec<ModelStreamEvent>, ProtocolError>> + Send + 'static>>;
+pub type ModelStreamSink = Arc<dyn Fn(ModelStreamEvent) + Send + Sync>;
 pub type CredentialFuture =
     Pin<Box<dyn Future<Output = Result<CredentialValue, ProtocolError>> + Send + 'static>>;
 
@@ -77,6 +78,41 @@ pub trait ModelProtocolAdapter: Send + Sync {
                 message: "adapter does not support streaming".into(),
                 retry_after_ms: None,
             })
+        })
+    }
+
+    fn stream_with_sink(
+        &self,
+        provider: ProviderInstanceDescriptor,
+        request: ModelGenerateRequest,
+        sink: ModelStreamSink,
+    ) -> ModelAdapterFuture {
+        let future = self.generate(provider, request);
+        Box::pin(async move {
+            let result = future.await?;
+            let mut seq = 0_u64;
+            if let Some(reasoning) = result.reasoning.as_deref()
+                && !reasoning.is_empty()
+            {
+                seq += 1;
+                sink(ModelStreamEvent::ReasoningDelta {
+                    sequence: seq,
+                    text: reasoning.to_owned(),
+                });
+            }
+            if !result.message.content.is_empty() {
+                seq += 1;
+                sink(ModelStreamEvent::MessageDelta {
+                    sequence: seq,
+                    text: result.message.content.clone(),
+                });
+            }
+            seq += 1;
+            sink(ModelStreamEvent::Usage {
+                sequence: seq,
+                value: result.usage.clone(),
+            });
+            Ok(result)
         })
     }
 }

@@ -12,6 +12,7 @@ mutsuki-runtime-sdk.workspace = true
 futures.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
