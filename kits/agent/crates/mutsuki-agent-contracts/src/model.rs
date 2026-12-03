@@ -38,6 +38,8 @@ pub struct AgentModelGenerateRequest {
     pub turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<AgentToolDescriptor>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tools_explicit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_policy: Option<ContextCachePolicy>,
 }

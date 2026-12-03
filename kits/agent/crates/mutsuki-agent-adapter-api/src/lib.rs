@@ -14,7 +14,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+mod media_payload;
 pub mod simple_react;
+pub use media_payload::*;
 pub use simple_react::*;
 
 pub use mutsuki_agent_contracts::{

@@ -4,16 +4,23 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mutsuki_agent_adapter_api::{CredentialBroker, ModelAdapterFuture, ModelProtocolAdapter};
+use mutsuki_agent_adapter_api::{
+    CredentialBroker, MAX_INLINE_MEDIA_BYTES, MAX_INLINE_TEXT_DOCUMENT_BYTES, ModelAdapterFuture,
+    ModelProtocolAdapter, decode_utf8_document_text, encode_base64, image_data_uri,
+    is_text_document_mime, read_resource_bytes,
+};
 use mutsuki_agent_contracts::{
-    AgentMessage, AgentModelGenerateResult, AgentModelStopReason, AgentRole, AgentToolCall,
-    AgentToolResultMetadata, AgentUsage, ModelCapability, ModelGenerateRequest,
+    AgentContentPart, AgentMessage, AgentModelGenerateResult, AgentModelStopReason, AgentRole,
+    AgentToolCall, AgentToolResultMetadata, AgentUsage, ModelCapability, ModelGenerateRequest,
     ModelProtocolAdapterDescriptor, ProtocolError, ProtocolErrorClass, ProviderInstanceDescriptor,
 };
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
 
-use crate::{error, install_crypto_provider, retryable_status, status_error, transport_error};
+use crate::{
+    error, format_document_text_block, install_crypto_provider, retryable_status, status_error,
+    transport_error,
+};
 
 pub const ADAPTER_ID: &str = "openai-responses";
 pub const PROTOCOL: &str = "openai.responses";
@@ -56,6 +63,7 @@ impl OpenAiResponsesAdapter {
             runner_id: RUNNER_ID.into(),
             capability: ModelCapability {
                 context_window: 128_000,
+                images: true,
                 tools: true,
                 structured_output: true,
                 reasoning: true,
@@ -208,7 +216,7 @@ fn responses_payload(value: ModelGenerateRequest) -> Result<Value, ProtocolError
                 instructions = Some(message.content.clone());
             }
             AgentRole::System => input.push(json!({"role": "system", "content": message.content})),
-            AgentRole::User => input.push(json!({"role": "user", "content": message.content})),
+            AgentRole::User => input.push(responses_user_message_payload(message)?),
             AgentRole::Assistant => {
                 let calls = assistant_tool_calls(message)?;
                 if !message.content.is_empty() {
@@ -487,6 +495,81 @@ fn invalid_request(message: impl Into<String>) -> ProtocolError {
     )
 }
 
+fn responses_user_message_payload(message: &AgentMessage) -> Result<Value, ProtocolError> {
+    if message.parts.is_empty() {
+        return Ok(json!({"role": "user", "content": message.content}));
+    }
+    let mut content = Vec::new();
+    if !message.content.is_empty() {
+        content.push(json!({"type": "input_text", "text": message.content}));
+    }
+    for part in &message.parts {
+        match part {
+            AgentContentPart::Text { text } => {
+                content.push(json!({"type": "input_text", "text": text}));
+            }
+            AgentContentPart::Image {
+                resource,
+                mime_type,
+                ..
+            } => {
+                let url = image_data_uri(resource, mime_type, MAX_INLINE_MEDIA_BYTES)?
+                    .unwrap_or_else(|| format!("resource://{}", resource.ref_id.as_str()));
+                content.push(json!({
+                    "type": "input_image",
+                    "image_url": url,
+                }));
+            }
+            AgentContentPart::RemoteUrl { url, .. } => {
+                content.push(json!({
+                    "type": "input_image",
+                    "image_url": url,
+                }));
+            }
+            AgentContentPart::Document {
+                resource,
+                mime_type,
+                filename,
+                ..
+            } => {
+                if is_text_document_mime(mime_type)
+                    && let Some(text) =
+                        decode_utf8_document_text(resource, MAX_INLINE_TEXT_DOCUMENT_BYTES)?
+                {
+                    content.push(json!({
+                        "type": "input_text",
+                        "text": format_document_text_block(filename.as_deref(), &text),
+                    }));
+                } else if !is_text_document_mime(mime_type)
+                    && let Some(bytes) = read_resource_bytes(resource, MAX_INLINE_MEDIA_BYTES)?
+                {
+                    let encoded = encode_base64(&bytes);
+                    content.push(json!({
+                        "type": "input_file",
+                        "filename": filename
+                            .clone()
+                            .unwrap_or_else(|| resource.ref_id.as_str().to_owned()),
+                        "file_data": format!("data:{mime_type};base64,{encoded}"),
+                    }));
+                } else {
+                    content.push(json!({
+                        "type": "input_file",
+                        "filename": filename,
+                        "resource_ref": resource.ref_id,
+                        "mime_type": mime_type,
+                    }));
+                }
+            }
+            AgentContentPart::Audio { .. } => {
+                return Err(invalid_request(
+                    "OpenAI Responses input audio parts are not supported",
+                ));
+            }
+        }
+    }
+    Ok(json!({"role": "user", "content": content}))
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
@@ -527,6 +610,7 @@ mod tests {
                 session_id: None,
                 turn_id: None,
                 tools: Vec::new(),
+                tools_explicit: false,
                 cache_policy: None,
             },
             tools: vec![tool],
@@ -666,5 +750,84 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.usage.cache_read_tokens, 40);
         assert_eq!(parsed.usage.cache_hit_ratio(), Some(0.8));
+    }
+
+    #[test]
+    fn responses_encodes_mmap_image_and_text_document_parts() {
+        let dir = std::env::temp_dir().join(format!(
+            "mutsuki-responses-multimodal-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("pic.png");
+        let md_path = dir.join("readme.md");
+        std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&md_path, b"# Title").unwrap();
+
+        let mmap_ref = |ref_id: &str,
+                        path: &std::path::Path|
+         -> mutsuki_agent_contracts::ResourceRef {
+            serde_json::from_value(json!({
+                "ref_id": ref_id,
+                "resource_id": {"kind_id": "file", "slot_id": ref_id, "generation": 1, "version": 1},
+                "semantic": "frozen_value",
+                "provider_id": "fs",
+                "resource_kind": "file",
+                "schema": "bytes",
+                "version": 1,
+                "generation": 1,
+                "access": {
+                    "type": "mmap_file",
+                    "path": path.to_string_lossy(),
+                    "offset": 0,
+                    "len": 0,
+                    "readonly": true
+                },
+                "size_hint": null,
+                "content_hash": null,
+                "lifetime": "persistent",
+                "lease": null,
+                "seal_state": "sealed"
+            }))
+            .unwrap()
+        };
+
+        let mut req = sample_request();
+        let mut msg = AgentMessage::user("check image");
+        msg.parts = vec![
+            mutsuki_agent_contracts::AgentContentPart::Image {
+                resource: mmap_ref("img-1", &png_path),
+                mime_type: "image/png".into(),
+                width: None,
+                height: None,
+                size_bytes: None,
+                provenance: None,
+            },
+            mutsuki_agent_contracts::AgentContentPart::Document {
+                resource: mmap_ref("doc-1", &md_path),
+                mime_type: "text/markdown".into(),
+                filename: Some("readme.md".into()),
+                size_bytes: None,
+                provenance: None,
+            },
+        ];
+        req.request.messages = vec![msg];
+
+        let payload = responses_payload(req).unwrap();
+        let content = payload["input"][0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "input_text");
+        assert_eq!(content[1]["type"], "input_image");
+        assert_eq!(
+            content[1]["image_url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+        assert_eq!(content[2]["type"], "input_text");
+        assert!(
+            content[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("<document name=\"readme.md\">\n# Title\n</document>")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

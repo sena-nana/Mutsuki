@@ -110,10 +110,10 @@ impl AdapterBackedModelProvider {
                     .or_else(|| metadata.get("reasoningEffort"))
             })
             .cloned();
-        let tools = if request.tools.is_empty() {
-            self.tools.as_ref().clone()
-        } else {
+        let tools = if request.tools_explicit || !request.tools.is_empty() {
             std::mem::take(&mut request.tools)
+        } else {
+            self.tools.as_ref().clone()
         };
         ModelGenerateRequest {
             request,
@@ -868,6 +868,7 @@ mod http_tests {
             session_id: None,
             turn_id: None,
             tools: Vec::new(),
+            tools_explicit: false,
             cache_policy: None,
         };
 
@@ -1017,6 +1018,7 @@ mod http_tests {
                 session_id: None,
                 turn_id: None,
                 tools: Vec::new(),
+                tools_explicit: false,
                 cache_policy: None,
             })
             .await
@@ -1060,6 +1062,7 @@ mod http_tests {
                 session_id: None,
                 turn_id: None,
                 tools: Vec::new(),
+                tools_explicit: false,
                 cache_policy: None,
             })
             .await
@@ -1103,6 +1106,7 @@ mod http_tests {
                     session_id: None,
                     turn_id: None,
                     tools: Vec::new(),
+                    tools_explicit: false,
                     cache_policy: None,
                 })
                 .await
@@ -1151,6 +1155,7 @@ mod http_tests {
                 session_id: None,
                 turn_id: None,
                 tools: Vec::new(),
+                tools_explicit: false,
                 cache_policy: None,
             })
             .await
@@ -1250,5 +1255,56 @@ mod http_tests {
             first.event,
             ModelStreamEvent::MessageDelta { text, .. } if text == "adapter response"
         ));
+    }
+
+    #[tokio::test]
+    async fn adapter_backed_provider_preserves_explicit_empty_tools_and_keeps_legacy_fallback() {
+        let recorded = Arc::new(Mutex::new(None));
+        let adapter: Arc<dyn ModelProtocolAdapter> = Arc::new(RecordingAdapter {
+            descriptor: ModelProtocolAdapterDescriptor {
+                adapter_id: "recording".into(),
+                protocol: "recording".into(),
+                version: "1".into(),
+                runner_id: "recording.runner".into(),
+                capability: ModelCapability::default(),
+            },
+            request: Arc::clone(&recorded),
+        });
+        let provider = AdapterBackedModelProvider::new(
+            ProviderInstanceDescriptor {
+                provider_id: "p-explicit-tools".into(),
+                adapter_id: "recording".into(),
+                endpoint: "https://example.invalid".into(),
+                credential: CredentialRef {
+                    credential_id: "cred".into(),
+                    revision: 1,
+                },
+                models: BTreeMap::from([("model".into(), ModelCapability::default())]),
+                headers: BTreeMap::new(),
+                compatibility: BTreeMap::new(),
+                remote_execution_allowed: true,
+            },
+            adapter,
+            vec![AgentToolDescriptor::new("boot_tool", "test.boot@1", "boot")],
+        )
+        .unwrap();
+
+        let mut explicit_empty =
+            AgentModelGenerateRequest::new("model", vec![AgentMessage::user("hi")]);
+        explicit_empty.tools = Vec::new();
+        explicit_empty.tools_explicit = true;
+        provider.generate_async(explicit_empty).await.unwrap();
+        let captured = recorded.lock().unwrap().take().unwrap();
+        assert!(
+            captured.tools.is_empty(),
+            "explicit empty tool list must not fall back to provider boot tools"
+        );
+
+        let legacy_unspecified =
+            AgentModelGenerateRequest::new("model", vec![AgentMessage::user("hi")]);
+        provider.generate_async(legacy_unspecified).await.unwrap();
+        let captured = recorded.lock().unwrap().take().unwrap();
+        assert_eq!(captured.tools.len(), 1);
+        assert_eq!(captured.tools[0].name, "boot_tool");
     }
 }

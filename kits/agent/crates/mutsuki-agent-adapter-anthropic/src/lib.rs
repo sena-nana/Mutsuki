@@ -19,13 +19,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mutsuki_agent_adapter_api::{
-    CredentialBroker, ModelAdapterFuture, ModelProtocolAdapter, ModelStreamFuture, ModelStreamSink,
+    CredentialBroker, MAX_INLINE_MEDIA_BYTES, MAX_INLINE_TEXT_DOCUMENT_BYTES, ModelAdapterFuture,
+    ModelProtocolAdapter, ModelStreamFuture, ModelStreamSink, decode_utf8_document_text,
+    encode_base64, is_text_document_mime, read_resource_bytes,
 };
 use mutsuki_agent_contracts::{
-    AgentMessage, AgentModelGenerateResult, AgentModelStopReason, AgentModelStreamResult,
-    AgentRole, AgentToolCall, AgentToolResultMetadata, AgentUsage, ModelCapability,
-    ModelGenerateRequest, ModelProtocolAdapterDescriptor, ModelStreamEvent, ProtocolError,
-    ProtocolErrorClass, ProviderInstanceDescriptor,
+    AgentContentPart, AgentMessage, AgentModelGenerateResult, AgentModelStopReason,
+    AgentModelStreamResult, AgentRole, AgentToolCall, AgentToolResultMetadata, AgentUsage,
+    ModelCapability, ModelGenerateRequest, ModelProtocolAdapterDescriptor, ModelStreamEvent,
+    ProtocolError, ProtocolErrorClass, ProviderInstanceDescriptor,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -76,6 +78,7 @@ impl AnthropicMessagesAdapter {
             capability: ModelCapability {
                 context_window: 200_000,
                 streaming: true,
+                images: true,
                 tools: true,
                 structured_output: false,
                 reasoning: true,
@@ -429,10 +432,7 @@ fn messages_payload_with_stream(
         let message = &value.request.messages[index];
         match message.role {
             AgentRole::System => {}
-            AgentRole::User => messages.push(json!({
-                "role": "user",
-                "content": message.content,
-            })),
+            AgentRole::User => messages.push(anthropic_user_message_payload(message)?),
             AgentRole::Assistant => {
                 let tool_calls = assistant_tool_calls(message)?;
                 if tool_calls.is_empty() {
@@ -1128,6 +1128,112 @@ fn status_error(status: u16) -> ProtocolError {
     )
 }
 
+fn anthropic_user_message_payload(message: &AgentMessage) -> Result<Value, ProtocolError> {
+    if message.parts.is_empty() {
+        return Ok(json!({
+            "role": "user",
+            "content": message.content,
+        }));
+    }
+    let mut content = Vec::new();
+    if !message.content.is_empty() {
+        content.push(json!({"type": "text", "text": message.content}));
+    }
+    for part in &message.parts {
+        match part {
+            AgentContentPart::Text { text } => {
+                content.push(json!({"type": "text", "text": text}));
+            }
+            AgentContentPart::Image {
+                resource,
+                mime_type,
+                ..
+            } => {
+                let Some(bytes) = read_resource_bytes(resource, MAX_INLINE_MEDIA_BYTES)? else {
+                    return Err(invalid_request(format!(
+                        "anthropic image resource `{}` must be file-backed",
+                        resource.ref_id.as_str()
+                    )));
+                };
+                content.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": mime_type,
+                        "data": encode_base64(&bytes),
+                    }
+                }));
+            }
+            AgentContentPart::RemoteUrl { url, .. } => {
+                content.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "url",
+                        "url": url,
+                    }
+                }));
+            }
+            AgentContentPart::Document {
+                resource,
+                mime_type,
+                filename,
+                ..
+            } => {
+                let mut block = if mime_type.eq_ignore_ascii_case("application/pdf") {
+                    let Some(bytes) = read_resource_bytes(resource, MAX_INLINE_MEDIA_BYTES)? else {
+                        return Err(invalid_request(format!(
+                            "anthropic pdf resource `{}` must be file-backed",
+                            resource.ref_id.as_str()
+                        )));
+                    };
+                    json!({
+                        "type": "document",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "application/pdf",
+                            "data": encode_base64(&bytes),
+                        }
+                    })
+                } else if is_text_document_mime(mime_type) {
+                    let Some(text) =
+                        decode_utf8_document_text(resource, MAX_INLINE_TEXT_DOCUMENT_BYTES)?
+                    else {
+                        return Err(invalid_request(format!(
+                            "anthropic text document resource `{}` must be file-backed",
+                            resource.ref_id.as_str()
+                        )));
+                    };
+                    json!({
+                        "type": "document",
+                        "source": {
+                            "type": "text",
+                            "media_type": "text/plain",
+                            "data": text,
+                        }
+                    })
+                } else {
+                    return Err(invalid_request(format!(
+                        "anthropic adapter does not support document mime type `{mime_type}`"
+                    )));
+                };
+                if let Some(title) = filename.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                    block["title"] = Value::String(title.to_owned());
+                }
+                content.push(block);
+            }
+            AgentContentPart::Audio { .. } => {
+                return Err(invalid_request(
+                    "anthropic adapter does not support audio input parts",
+                ));
+            }
+        }
+    }
+    Ok(json!({
+        "role": "user",
+        "content": content,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1158,6 +1264,7 @@ mod tests {
                 session_id: None,
                 turn_id: None,
                 tools: Vec::new(),
+                tools_explicit: false,
                 cache_policy: None,
             },
             tools: Vec::new(),
@@ -1305,6 +1412,7 @@ mod tests {
                 session_id: None,
                 turn_id: None,
                 tools: Vec::new(),
+                tools_explicit: false,
                 cache_policy: None,
             },
             tools: Vec::new(),
@@ -1438,6 +1546,7 @@ mod tests {
                         session_id: None,
                         turn_id: None,
                         tools: Vec::new(),
+                        tools_explicit: false,
                         cache_policy: None,
                     },
                     tools: vec![tool],
@@ -1599,6 +1708,7 @@ mod tests {
                         session_id: None,
                         turn_id: None,
                         tools: Vec::new(),
+                        tools_explicit: false,
                         cache_policy: None,
                     },
                     tools: Vec::new(),
@@ -1792,5 +1902,143 @@ mod tests {
                 .any(|e| matches!(e, ModelStreamEvent::Completed { .. }))
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn anthropic_encodes_mmap_image_pdf_and_text_documents_over_http() {
+        let dir = std::env::temp_dir().join(format!(
+            "mutsuki-anthropic-multimodal-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("sample.png");
+        let pdf_path = dir.join("doc.pdf");
+        let txt_path = dir.join("note.txt");
+        std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&pdf_path, b"%PDF-1.4").unwrap();
+        std::fs::write(&txt_path, b"hello claude").unwrap();
+
+        let mmap_ref = |ref_id: &str,
+                        path: &std::path::Path|
+         -> mutsuki_agent_contracts::ResourceRef {
+            serde_json::from_value(json!({
+                "ref_id": ref_id,
+                "resource_id": {"kind_id": "file", "slot_id": ref_id, "generation": 1, "version": 1},
+                "semantic": "frozen_value",
+                "provider_id": "fs",
+                "resource_kind": "file",
+                "schema": "bytes",
+                "version": 1,
+                "generation": 1,
+                "access": {
+                    "type": "mmap_file",
+                    "path": path.to_string_lossy(),
+                    "offset": 0,
+                    "len": 0,
+                    "readonly": true
+                },
+                "size_hint": null,
+                "content_hash": null,
+                "lifetime": "persistent",
+                "lease": null,
+                "seal_state": "sealed"
+            }))
+            .unwrap()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = read_json_request(&mut stream);
+            tx.send(body).unwrap();
+            let response_body = json!({
+                "id": "msg_multimodal",
+                "type": "message",
+                "role": "assistant",
+                "model": DEFAULT_MODEL,
+                "content": [{"type": "text", "text": "seen"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 2}
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            stream.write_all(http.as_bytes()).unwrap();
+        });
+
+        let adapter = AnthropicMessagesAdapter::new(
+            AnthropicMessagesAdapter::default_descriptor(),
+            Arc::new(StaticCredentials),
+        )
+        .unwrap();
+        let provider = provider_descriptor(
+            "anthropic-console",
+            &format!("http://{address}"),
+            CredentialRef {
+                credential_id: "cred".into(),
+                revision: 1,
+            },
+            DEFAULT_MODEL,
+        );
+
+        let mut msg = AgentMessage::user("check all");
+        msg.parts = vec![
+            AgentContentPart::Image {
+                resource: mmap_ref("img-1", &png_path),
+                mime_type: "image/png".into(),
+                width: None,
+                height: None,
+                size_bytes: None,
+                provenance: None,
+            },
+            AgentContentPart::Document {
+                resource: mmap_ref("doc-pdf", &pdf_path),
+                mime_type: "application/pdf".into(),
+                filename: Some("doc.pdf".into()),
+                size_bytes: None,
+                provenance: None,
+            },
+            AgentContentPart::Document {
+                resource: mmap_ref("doc-txt", &txt_path),
+                mime_type: "text/plain".into(),
+                filename: Some("note.txt".into()),
+                size_bytes: None,
+                provenance: None,
+            },
+        ];
+
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(adapter.generate(provider, model_request(vec![msg])))
+            .unwrap();
+        assert_eq!(result.message.content, "seen");
+
+        let sent = rx.recv().unwrap();
+        let content = sent["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["type"], "base64");
+        assert_eq!(content[1]["source"]["media_type"], "image/png");
+        assert_eq!(content[1]["source"]["data"], "iVBORw0KGgo=");
+        assert_eq!(content[2]["type"], "document");
+        assert_eq!(content[2]["title"], "doc.pdf");
+        assert_eq!(content[2]["source"]["type"], "base64");
+        assert_eq!(content[2]["source"]["media_type"], "application/pdf");
+        assert_eq!(content[2]["source"]["data"], "JVBERi0xLjQ=");
+        assert_eq!(content[3]["type"], "document");
+        assert_eq!(content[3]["title"], "note.txt");
+        assert_eq!(content[3]["source"]["type"], "text");
+        assert_eq!(content[3]["source"]["media_type"], "text/plain");
+        assert_eq!(content[3]["source"]["data"], "hello claude");
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

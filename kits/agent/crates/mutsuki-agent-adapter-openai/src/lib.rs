@@ -19,7 +19,9 @@ use std::time::Duration;
 
 use futures::future::join_all;
 use mutsuki_agent_adapter_api::{
-    CredentialBroker, ModelAdapterFuture, ModelProtocolAdapter, ModelStreamFuture, ModelStreamSink,
+    CredentialBroker, MAX_INLINE_MEDIA_BYTES, MAX_INLINE_TEXT_DOCUMENT_BYTES, ModelAdapterFuture,
+    ModelProtocolAdapter, ModelStreamFuture, ModelStreamSink, decode_utf8_document_text,
+    encode_base64, image_data_uri, is_text_document_mime, read_resource_bytes,
 };
 use mutsuki_agent_contracts::{
     AgentContentPart, AgentMessage, AgentModelGenerateResult, AgentModelStopReason,
@@ -89,6 +91,7 @@ impl OpenAiCompatibleAdapter {
             capability: mutsuki_agent_contracts::ModelCapability {
                 context_window: 128_000,
                 streaming: true,
+                images: true,
                 tools: true,
                 structured_output: true,
                 ..mutsuki_agent_contracts::ModelCapability::default()
@@ -131,7 +134,7 @@ impl OpenAiCompatibleAdapter {
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .min(3);
-        let payload = payload(request, stream, &provider.compatibility);
+        let payload = payload(request, stream, &provider.compatibility)?;
         for attempt in 0..=retries {
             let mut builder = self.client.post(endpoint.clone()).json(&payload);
             if let Some(secret) = token.as_deref() {
@@ -566,14 +569,17 @@ fn payload(
     value: ModelGenerateRequest,
     stream: bool,
     compatibility: &BTreeMap<String, Value>,
-) -> Value {
+) -> Result<Value, ProtocolError> {
     let cache_policy = value.request.cache_policy.as_ref().filter(|p| p.enabled);
+    let messages = value
+        .request
+        .messages
+        .iter()
+        .map(message_payload)
+        .collect::<Result<Vec<_>, _>>()?;
     let mut payload = serde_json::Map::from_iter([
         ("model".into(), Value::String(value.request.model)),
-        (
-            "messages".into(),
-            Value::Array(value.request.messages.iter().map(message_payload).collect()),
-        ),
+        ("messages".into(), Value::Array(messages)),
         ("stream".into(), Value::Bool(stream)),
     ]);
     if stream
@@ -637,10 +643,17 @@ fn payload(
     if let Some(reasoning) = value.reasoning {
         payload.insert("reasoning_effort".into(), reasoning);
     }
-    Value::Object(payload)
+    Ok(Value::Object(payload))
 }
 
-fn message_payload(message: &AgentMessage) -> Value {
+pub(crate) fn format_document_text_block(filename: Option<&str>, text: &str) -> String {
+    match filename.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => format!("<document name=\"{name}\">\n{text}\n</document>"),
+        None => format!("<document>\n{text}\n</document>"),
+    }
+}
+
+fn message_payload(message: &AgentMessage) -> Result<Value, ProtocolError> {
     let role = match message.role {
         AgentRole::System => "system",
         AgentRole::User => "user",
@@ -664,13 +677,24 @@ fn message_payload(message: &AgentMessage) -> Value {
                     mime_type,
                     ..
                 } => {
-                    parts.push(json!({
-                        "type": "image_url",
-                        "image_url": {
-                            "url": format!("resource://{}", resource.ref_id),
-                            "mime_type": mime_type,
-                        }
-                    }));
+                    if let Some(data_uri) =
+                        image_data_uri(resource, mime_type, MAX_INLINE_MEDIA_BYTES)?
+                    {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": data_uri,
+                            }
+                        }));
+                    } else {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format!("resource://{}", resource.ref_id.as_str()),
+                                "mime_type": mime_type,
+                            }
+                        }));
+                    }
                 }
                 AgentContentPart::Audio {
                     resource,
@@ -691,14 +715,37 @@ fn message_payload(message: &AgentMessage) -> Value {
                     filename,
                     ..
                 } => {
-                    parts.push(json!({
-                        "type": "file",
-                        "file": {
-                            "resource_ref": resource.ref_id,
-                            "mime_type": mime_type,
-                            "filename": filename,
-                        }
-                    }));
+                    if is_text_document_mime(mime_type)
+                        && let Some(text) =
+                            decode_utf8_document_text(resource, MAX_INLINE_TEXT_DOCUMENT_BYTES)?
+                    {
+                        parts.push(json!({
+                            "type": "text",
+                            "text": format_document_text_block(filename.as_deref(), &text),
+                        }));
+                    } else if !is_text_document_mime(mime_type)
+                        && let Some(bytes) = read_resource_bytes(resource, MAX_INLINE_MEDIA_BYTES)?
+                    {
+                        let encoded = encode_base64(&bytes);
+                        parts.push(json!({
+                            "type": "file",
+                            "file": {
+                                "filename": filename
+                                    .clone()
+                                    .unwrap_or_else(|| resource.ref_id.as_str().to_owned()),
+                                "file_data": format!("data:{mime_type};base64,{encoded}"),
+                            }
+                        }));
+                    } else {
+                        parts.push(json!({
+                            "type": "file",
+                            "file": {
+                                "resource_ref": resource.ref_id,
+                                "mime_type": mime_type,
+                                "filename": filename,
+                            }
+                        }));
+                    }
                 }
                 AgentContentPart::RemoteUrl { url, mime_type } => {
                     parts.push(json!({
@@ -746,7 +793,7 @@ fn message_payload(message: &AgentMessage) -> Value {
     {
         value["tool_call_id"] = Value::String(call_id.into());
     }
-    value
+    Ok(value)
 }
 
 fn parse_response(body: Value) -> Result<AgentModelGenerateResult, ProtocolError> {
@@ -1237,7 +1284,7 @@ mod tests {
         };
         let mut assistant = AgentMessage::assistant("");
         assistant.metadata = Some(json!({"tool_calls": [call]}));
-        let assistant_payload = message_payload(&assistant);
+        let assistant_payload = message_payload(&assistant).unwrap();
         assert_eq!(assistant_payload["tool_calls"][0]["id"], "call-1");
         assert_eq!(
             assistant_payload["tool_calls"][0]["function"]["name"],
@@ -1251,7 +1298,7 @@ mod tests {
             metadata: Some(json!({"call_id": "call-1"})),
             parts: Vec::new(),
         };
-        let tool_payload = message_payload(&tool);
+        let tool_payload = message_payload(&tool).unwrap();
         assert_eq!(tool_payload["role"], "tool");
         assert_eq!(tool_payload["tool_call_id"], "call-1");
     }
@@ -1273,6 +1320,7 @@ mod tests {
                 session_id: None,
                 turn_id: None,
                 tools: Vec::new(),
+                tools_explicit: false,
                 cache_policy: None,
             },
             tools: vec![tool],
@@ -1635,7 +1683,7 @@ mod tests {
             AgentToolDescriptor::new("z_tool", "test.z@1", "z"),
             AgentToolDescriptor::new("a_tool", "test.a@1", "a"),
         ];
-        let body = payload(req, false, &BTreeMap::new());
+        let body = payload(req, false, &BTreeMap::new()).unwrap();
         assert_eq!(body["prompt_cache_key"], "lilia:sess-42");
         assert_eq!(body["tools"][0]["function"]["name"], "a_tool");
         assert_eq!(body["tools"][1]["function"]["name"], "z_tool");
@@ -1771,5 +1819,147 @@ mod tests {
                 .any(|e| matches!(e, ModelStreamEvent::Completed { .. }))
         );
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn chat_completions_encodes_mmap_image_and_document_parts_over_http() {
+        let dir =
+            std::env::temp_dir().join(format!("mutsuki-openai-multimodal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("sample.png");
+        let note_path = dir.join("note.txt");
+        let pdf_path = dir.join("doc.pdf");
+        std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&note_path, b"hello attachment").unwrap();
+        std::fs::write(&pdf_path, b"%PDF-1.4").unwrap();
+
+        let mmap_ref = |ref_id: &str,
+                        path: &std::path::Path|
+         -> mutsuki_agent_contracts::ResourceRef {
+            serde_json::from_value(json!({
+                "ref_id": ref_id,
+                "resource_id": {"kind_id": "file", "slot_id": ref_id, "generation": 1, "version": 1},
+                "semantic": "frozen_value",
+                "provider_id": "fs",
+                "resource_kind": "file",
+                "schema": "bytes",
+                "version": 1,
+                "generation": 1,
+                "access": {
+                    "type": "mmap_file",
+                    "path": path.to_string_lossy(),
+                    "offset": 0,
+                    "len": 0,
+                    "readonly": true
+                },
+                "size_hint": null,
+                "content_hash": null,
+                "lifetime": "persistent",
+                "lease": null,
+                "seal_state": "sealed"
+            }))
+            .unwrap()
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let body: Value = loop {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+                    let len = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .map(str::trim)
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap();
+                    let body_start = header_end + 4;
+                    if buf.len() >= body_start + len {
+                        break serde_json::from_slice(&buf[body_start..body_start + len]).unwrap();
+                    }
+                }
+            };
+            tx.send(body).unwrap();
+            let resp = json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.len(),
+                resp
+            );
+            stream.write_all(http.as_bytes()).unwrap();
+        });
+
+        let adapter =
+            OpenAiCompatibleAdapter::new(descriptor(), Arc::new(TestCredentials)).unwrap();
+        let mut req = request();
+        let mut msg = AgentMessage::user("inspect attachments");
+        msg.parts = vec![
+            AgentContentPart::Image {
+                resource: mmap_ref("img-1", &png_path),
+                mime_type: "image/png".into(),
+                width: None,
+                height: None,
+                size_bytes: None,
+                provenance: None,
+            },
+            AgentContentPart::Document {
+                resource: mmap_ref("doc-txt", &note_path),
+                mime_type: "text/plain".into(),
+                filename: Some("note.txt".into()),
+                size_bytes: None,
+                provenance: None,
+            },
+            AgentContentPart::Document {
+                resource: mmap_ref("doc-pdf", &pdf_path),
+                mime_type: "application/pdf".into(),
+                filename: Some("doc.pdf".into()),
+                size_bytes: None,
+                provenance: None,
+            },
+        ];
+        req.request.messages = vec![msg];
+
+        let result = adapter
+            .generate(provider(format!("http://{address}/v1")), req)
+            .await
+            .unwrap();
+        assert_eq!(result.message.content, "ok");
+
+        let sent = rx.recv().unwrap();
+        let parts = sent["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+        assert_eq!(parts[2]["type"], "text");
+        assert!(
+            parts[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("<document name=\"note.txt\">\nhello attachment\n</document>")
+        );
+        assert_eq!(parts[3]["type"], "file");
+        assert_eq!(parts[3]["file"]["filename"], "doc.pdf");
+        assert_eq!(
+            parts[3]["file"]["file_data"],
+            "data:application/pdf;base64,JVBERi0xLjQ="
+        );
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

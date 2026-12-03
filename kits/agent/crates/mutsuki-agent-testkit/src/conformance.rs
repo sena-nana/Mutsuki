@@ -163,6 +163,7 @@ pub fn model_stream_round_trip() {
             session_id: None,
             turn_id: None,
             tools: Vec::new(),
+            tools_explicit: false,
             cache_policy: None,
         })
         .expect("model generate works");
@@ -180,6 +181,7 @@ pub fn model_stream_round_trip() {
                 session_id: None,
                 turn_id: None,
                 tools: Vec::new(),
+                tools_explicit: false,
                 cache_policy: None,
             },
         })

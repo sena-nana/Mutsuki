@@ -82,6 +82,7 @@ pub(crate) fn build_model_generate_request(
         session_id: request.session_id.clone(),
         turn_id: Some(turn_id.to_owned()),
         tools,
+        tools_explicit: true,
         cache_policy: cache_policy_for_profile(profile),
     }
 }

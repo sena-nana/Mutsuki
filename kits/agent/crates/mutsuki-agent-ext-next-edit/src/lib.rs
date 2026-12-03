@@ -939,6 +939,7 @@ fn next_edit_generate_request(
         session_id: None,
         turn_id: None,
         tools: Vec::new(),
+        tools_explicit: false,
         cache_policy: None,
     }))
 }

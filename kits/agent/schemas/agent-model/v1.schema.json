@@ -13,6 +13,9 @@
     "result_protocol_id": { "type": ["string", "null"] },
     "result_context": true,
     "session_id": { "type": ["string", "null"] },
+    "turn_id": { "type": ["string", "null"] },
+    "tools": { "type": "array" },
+    "tools_explicit": { "type": "boolean" },
     "output_resource": { "type": ["object", "null"] },
     "stop_reason": { "enum": ["stop", "tool_calls", "length", "content_filter", "other"] },
     "tool_calls": {

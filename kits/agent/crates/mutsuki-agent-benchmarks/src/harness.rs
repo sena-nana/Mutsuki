@@ -1792,6 +1792,7 @@ fn model_request(scenario: &str, tool_messages: Vec<AgentMessage>) -> AgentModel
         session_id: None,
         turn_id: None,
         tools: Vec::new(),
+        tools_explicit: false,
         cache_policy: None,
     }
 }
