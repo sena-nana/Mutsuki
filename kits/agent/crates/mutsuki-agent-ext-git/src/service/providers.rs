@@ -69,6 +69,7 @@ impl ContextProvider for SharedGitService {
                 estimated_bytes: 64,
                 priority: 0,
                 required: false,
+                placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
             });
         }
         let (worktree, head) = self.backend.discover(path)?;
@@ -98,6 +99,7 @@ impl ContextProvider for SharedGitService {
             estimated_bytes: 256,
             priority: 10,
             required: false,
+            placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
         })
     }
 }

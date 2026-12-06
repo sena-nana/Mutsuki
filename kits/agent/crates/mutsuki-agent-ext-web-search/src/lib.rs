@@ -1025,6 +1025,7 @@ impl ContextProvider for SharedWebSearchService {
             estimated_bytes: 128,
             priority: 0,
             required: false,
+            placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
         })
     }
 }

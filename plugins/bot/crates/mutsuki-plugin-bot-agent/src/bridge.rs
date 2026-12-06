@@ -523,6 +523,7 @@ pub(crate) fn event_message(
                     source_kind: CONTEXT_SOURCE_ICL.into(),
                     text: summary,
                     source_id: resolved_origin_key(event),
+                    placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
                 });
             }
         }
@@ -537,6 +538,7 @@ pub(crate) fn event_message(
                 source_kind: CONTEXT_SOURCE_IDENTIFIERS.into(),
                 text,
                 source_id: resolved_origin_key(event),
+                placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
             });
         }
     }
@@ -551,6 +553,7 @@ pub(crate) fn event_message(
             source_kind: CONTEXT_SOURCE_PERSONA.into(),
             text: prompt.to_owned(),
             source_id: "persona".into(),
+            placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
         });
     }
     if !injections.is_empty() {

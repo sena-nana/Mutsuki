@@ -39,6 +39,19 @@ pub enum AgentPermissionMode {
     ReadOnly,
 }
 
+/// Controls how the agent loop reacts when a user rejects a pending tool
+/// approval request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDenialPolicy {
+    /// Abort the current run with `AgentRunStatus::Cancelled` (legacy default).
+    #[default]
+    CancelRun,
+    /// Return a structured tool-error result to the model so it can adjust its
+    /// plan and continue in the same turn.
+    ContinueWithToolError,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentRunRequest {
     pub profile_id: String,
@@ -58,6 +71,8 @@ pub struct AgentRunRequest {
     pub stream: bool,
     #[serde(default)]
     pub permission_mode: AgentPermissionMode,
+    #[serde(default)]
+    pub approval_denial_policy: ApprovalDenialPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +100,7 @@ impl AgentRunRequest {
             budget: AgentRunBudget::default(),
             stream: false,
             permission_mode: AgentPermissionMode::Ask,
+            approval_denial_policy: ApprovalDenialPolicy::default(),
             model: None,
             provider_hint: None,
             metadata: None,

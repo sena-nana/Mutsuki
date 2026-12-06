@@ -27,7 +27,7 @@ use mutsuki_agent_contracts::{
     AgentContentPart, AgentMessage, AgentModelGenerateResult, AgentModelStopReason,
     AgentModelStreamResult, AgentRole, AgentToolCall, AgentToolResultMetadata, AgentUsage,
     ModelCapability, ModelGenerateRequest, ModelProtocolAdapterDescriptor, ModelStreamEvent,
-    ProtocolError, ProtocolErrorClass, ProviderInstanceDescriptor,
+    ProtocolError, ProtocolErrorClass, ProviderInstanceDescriptor, is_trailing_context_message,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -38,6 +38,10 @@ pub const RUNNER_ID: &str = "mutsuki.agent.adapter.anthropic-messages.runner";
 pub const DEFAULT_ENDPOINT: &str = "https://api.anthropic.com";
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-20250514";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+const DEFAULT_MAX_TOKENS_STANDARD: u64 = 8_192;
+const DEFAULT_MAX_TOKENS_EXTENDED: u64 = 16_384;
+const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 250;
+const MAX_RETRY_DELAY_MS: u64 = 10_000;
 
 #[derive(Clone)]
 pub struct AnthropicMessagesAdapter {
@@ -109,6 +113,11 @@ impl AnthropicMessagesAdapter {
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .min(3);
+        let retry_base_delay_ms = provider
+            .compatibility
+            .get("retry_base_delay_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_RETRY_BASE_DELAY_MS);
         let payload = messages_payload_with_stream(request, stream)?;
         for attempt in 0..=retries {
             let mut builder = self
@@ -125,19 +134,23 @@ impl AnthropicMessagesAdapter {
                 builder = builder.header(name, value);
             }
             let sent = if stream {
-                match tokio::time::timeout(Duration::from_millis(timeout_ms), builder.send()).await
+                if let Ok(res) =
+                    tokio::time::timeout(Duration::from_millis(timeout_ms), builder.send()).await
                 {
-                    Ok(res) => res,
-                    Err(_) => {
-                        if attempt < retries {
-                            continue;
+                    res
+                } else {
+                    if attempt < retries {
+                        let delay = compute_retry_delay(attempt, retry_base_delay_ms, None);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
                         }
-                        return Err(error(
-                            "agent.adapter.transport",
-                            ProtocolErrorClass::Timeout,
-                            "model request timed out",
-                        ));
+                        continue;
                     }
+                    return Err(error(
+                        "agent.adapter.transport",
+                        ProtocolErrorClass::Timeout,
+                        "model request timed out",
+                    ));
                 }
             } else {
                 builder.send().await
@@ -149,10 +162,24 @@ impl AnthropicMessagesAdapter {
                 Ok(response)
                     if retryable_status(response.status().as_u16()) && attempt < retries =>
                 {
+                    let retry_after_ms = parse_retry_after_ms(response.headers());
+                    let delay = compute_retry_delay(attempt, retry_base_delay_ms, retry_after_ms);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                     continue;
                 }
-                Ok(response) => return Err(status_error(response.status().as_u16())),
+                Ok(response) => {
+                    let retry_after_ms = parse_retry_after_ms(response.headers());
+                    let mut err = status_error(response.status().as_u16());
+                    err.retry_after_ms = retry_after_ms;
+                    return Err(err);
+                }
                 Err(err) if (err.is_timeout() || err.is_connect()) && attempt < retries => {
+                    let delay = compute_retry_delay(attempt, retry_base_delay_ms, None);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                     continue;
                 }
                 Err(err) => return Err(transport_error(&err)),
@@ -431,8 +458,23 @@ fn messages_payload_with_stream(
     while index < value.request.messages.len() {
         let message = &value.request.messages[index];
         match message.role {
-            AgentRole::System => {}
-            AgentRole::User => messages.push(anthropic_user_message_payload(message)?),
+            AgentRole::System => {
+                if is_trailing_context_message(message) && !message.content.is_empty() {
+                    push_anthropic_user_message(
+                        &mut messages,
+                        json!({
+                            "role": "user",
+                            "content": [{"type": "text", "text": message.content}],
+                        }),
+                    );
+                }
+            }
+            AgentRole::User => {
+                push_anthropic_user_message(
+                    &mut messages,
+                    anthropic_user_message_payload(message)?,
+                );
+            }
             AgentRole::Assistant => {
                 let tool_calls = assistant_tool_calls(message)?;
                 if tool_calls.is_empty() {
@@ -496,7 +538,10 @@ fn messages_payload_with_stream(
                     content.push(block);
                     index += 1;
                 }
-                messages.push(json!({"role": "user", "content": content}));
+                push_anthropic_user_message(
+                    &mut messages,
+                    json!({"role": "user", "content": content}),
+                );
                 continue;
             }
         }
@@ -507,9 +552,13 @@ fn messages_payload_with_stream(
             "tool_use `{unresolved}` is missing its tool_result"
         )));
     }
+    let max_tokens = value
+        .request
+        .max_output_tokens
+        .unwrap_or_else(|| default_max_tokens(&value.request.model));
     let mut payload = json!({
         "model": value.request.model,
-        "max_tokens": value.request.max_output_tokens.unwrap_or(1024),
+        "max_tokens": max_tokens,
         "messages": messages,
     });
     if stream {
@@ -520,7 +569,11 @@ fn messages_payload_with_stream(
         .request
         .messages
         .iter()
-        .filter(|message| message.role == AgentRole::System && !message.content.is_empty())
+        .filter(|message| {
+            message.role == AgentRole::System
+                && !is_trailing_context_message(message)
+                && !message.content.is_empty()
+        })
         .map(|message| message.content.as_str())
         .collect();
     if !system_messages.is_empty() {
@@ -1072,8 +1125,76 @@ impl AnthropicSseAccumulator {
     }
 }
 
+fn default_max_tokens(model: &str) -> u64 {
+    let lower = model.trim().to_ascii_lowercase();
+    let is_claude_3_7 = lower.contains("claude-3-7") || lower.contains("claude-3.7");
+    let is_claude_4_plus = lower.contains("claude-4")
+        || lower.contains("sonnet-4")
+        || lower.contains("opus-4")
+        || lower.contains("haiku-4");
+    if is_claude_3_7 || is_claude_4_plus {
+        DEFAULT_MAX_TOKENS_EXTENDED
+    } else {
+        DEFAULT_MAX_TOKENS_STANDARD
+    }
+}
+
+fn push_anthropic_user_message(messages: &mut Vec<Value>, incoming: Value) {
+    let should_merge = messages
+        .last()
+        .and_then(|msg| msg.get("role"))
+        .and_then(Value::as_str)
+        == Some("user");
+    if !should_merge {
+        messages.push(incoming);
+        return;
+    }
+    let Some(last) = messages.last_mut() else {
+        messages.push(incoming);
+        return;
+    };
+    let mut blocks = anthropic_content_blocks(last.get("content"));
+    blocks.extend(anthropic_content_blocks(incoming.get("content")));
+    last["content"] = Value::Array(blocks);
+}
+
+fn anthropic_content_blocks(content: Option<&Value>) -> Vec<Value> {
+    match content {
+        Some(Value::Array(items)) => items.clone(),
+        Some(Value::String(text)) if !text.is_empty() => {
+            vec![json!({"type": "text", "text": text})]
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn retryable_status(status: u16) -> bool {
     status == 429 || (500..600).contains(&status)
+}
+
+fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let seconds = raw.parse::<u64>().ok()?;
+    Some(seconds.saturating_mul(1_000).min(MAX_RETRY_DELAY_MS))
+}
+
+fn compute_retry_delay(attempt: u64, base_delay_ms: u64, retry_after_ms: Option<u64>) -> Duration {
+    if let Some(ms) = retry_after_ms {
+        return Duration::from_millis(ms.min(MAX_RETRY_DELAY_MS));
+    }
+    if base_delay_ms == 0 {
+        return Duration::ZERO;
+    }
+    let shift = u32::try_from(attempt).unwrap_or(u32::MAX).min(16);
+    let multiplier = 1_u64.checked_shl(shift).unwrap_or(u64::MAX);
+    let delay_ms = base_delay_ms
+        .saturating_mul(multiplier)
+        .min(MAX_RETRY_DELAY_MS);
+    Duration::from_millis(delay_ms)
 }
 
 fn error(code: &str, class: ProtocolErrorClass, message: &str) -> ProtocolError {
@@ -2040,5 +2161,260 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trailing_context_is_not_hoisted_into_cached_system_and_merges_cleanly() {
+        let transcript = vec![
+            AgentMessage::user("turn 1"),
+            AgentMessage::assistant("answer 1"),
+            AgentMessage::user("turn 2"),
+        ];
+        let injections = vec![
+            mutsuki_agent_contracts::ContextInjection::new(
+                "stable system rules",
+                mutsuki_agent_contracts::ContextProvenance::new("prompt", "prompt", "sys", "1"),
+            ),
+            mutsuki_agent_contracts::ContextInjection::trailing(
+                "volatile status v1",
+                mutsuki_agent_contracts::ContextProvenance::new(
+                    "provider",
+                    "context_provider",
+                    "status",
+                    "2",
+                ),
+            ),
+        ];
+        let projected =
+            mutsuki_agent_contracts::apply_injections_to_messages(&injections, &transcript);
+        let mut req = model_request(projected);
+        req.request.cache_policy =
+            Some(mutsuki_agent_contracts::ContextCachePolicy::harness_default());
+
+        let payload_v1 = messages_payload(req).unwrap();
+        let system_v1 = payload_v1["system"].as_array().unwrap();
+        assert_eq!(system_v1.len(), 1);
+        assert_eq!(system_v1[0]["text"], "stable system rules");
+        assert_eq!(system_v1[0]["cache_control"]["type"], "ephemeral");
+
+        let msgs = payload_v1["messages"].as_array().unwrap();
+        // Alternating user -> assistant -> user (with trailing context merged before user text).
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"], "turn 1");
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["content"], "answer 1");
+        assert_eq!(msgs[2]["role"], "user");
+        let last_blocks = msgs[2]["content"].as_array().unwrap();
+        assert_eq!(last_blocks.len(), 2);
+        assert_eq!(last_blocks[0]["text"], "volatile status v1");
+        assert_eq!(last_blocks[1]["text"], "turn 2");
+
+        // Changing volatile trailing context must keep top-level `system` and history prefix identical.
+        let injections_v2 = vec![
+            injections[0].clone(),
+            mutsuki_agent_contracts::ContextInjection::trailing(
+                "volatile status v2",
+                mutsuki_agent_contracts::ContextProvenance::new(
+                    "provider",
+                    "context_provider",
+                    "status",
+                    "3",
+                ),
+            ),
+        ];
+        let projected_v2 =
+            mutsuki_agent_contracts::apply_injections_to_messages(&injections_v2, &transcript);
+        let mut req_v2 = model_request(projected_v2);
+        req_v2.request.cache_policy =
+            Some(mutsuki_agent_contracts::ContextCachePolicy::harness_default());
+        let payload_v2 = messages_payload(req_v2).unwrap();
+        assert_eq!(payload_v1["system"], payload_v2["system"]);
+        assert_eq!(payload_v1["messages"][0], payload_v2["messages"][0]);
+        assert_eq!(payload_v1["messages"][1], payload_v2["messages"][1]);
+        assert_eq!(
+            payload_v2["messages"][2]["content"][0]["text"],
+            "volatile status v2"
+        );
+
+        // Trailing context after tool_result merges after tool_result inside the same user turn.
+        let mut assistant_tool = AgentMessage::assistant("");
+        assistant_tool.metadata = Some(json!({
+            "tool_calls": [{
+                "call_id": "toolu_9",
+                "name": "read",
+                "input": {}
+            }]
+        }));
+        let tool_res = AgentMessage {
+            role: AgentRole::Tool,
+            content: "ok".into(),
+            name: Some("read".into()),
+            metadata: Some(
+                serde_json::to_value(AgentToolResultMetadata {
+                    call_id: "toolu_9".into(),
+                    output_ref: None,
+                    is_error: false,
+                    error: None,
+                })
+                .unwrap(),
+            ),
+            parts: Vec::new(),
+        };
+        let projected_tool = mutsuki_agent_contracts::apply_injections_to_messages(
+            &injections,
+            &[AgentMessage::user("go"), assistant_tool, tool_res],
+        );
+        let payload_tool = messages_payload(model_request(projected_tool)).unwrap();
+        assert_eq!(payload_tool["system"], "stable system rules");
+        let tool_msgs = payload_tool["messages"].as_array().unwrap();
+        assert_eq!(tool_msgs.len(), 3);
+        assert_eq!(tool_msgs[2]["role"], "user");
+        assert_eq!(tool_msgs[2]["content"][0]["type"], "tool_result");
+        assert_eq!(tool_msgs[2]["content"][1]["type"], "text");
+        assert_eq!(tool_msgs[2]["content"][1]["text"], "volatile status v1");
+    }
+
+    #[test]
+    fn default_max_tokens_scales_by_model_and_honors_explicit_override() {
+        let mut req_claude4 = model_request(vec![AgentMessage::user("hi")]);
+        req_claude4.request.model = "claude-sonnet-4-20250514".into();
+        req_claude4.request.max_output_tokens = None;
+        assert_eq!(messages_payload(req_claude4).unwrap()["max_tokens"], 16_384);
+
+        let mut req_claude37 = model_request(vec![AgentMessage::user("hi")]);
+        req_claude37.request.model = "claude-3-7-sonnet-20250219".into();
+        req_claude37.request.max_output_tokens = None;
+        assert_eq!(
+            messages_payload(req_claude37).unwrap()["max_tokens"],
+            16_384
+        );
+
+        let mut req_other = model_request(vec![AgentMessage::user("hi")]);
+        req_other.request.model = "claude-3-5-sonnet-20241022".into();
+        req_other.request.max_output_tokens = None;
+        assert_eq!(messages_payload(req_other).unwrap()["max_tokens"], 8_192);
+
+        let mut req_explicit = model_request(vec![AgentMessage::user("hi")]);
+        req_explicit.request.model = "claude-sonnet-4-20250514".into();
+        req_explicit.request.max_output_tokens = Some(512);
+        assert_eq!(messages_payload(req_explicit).unwrap()["max_tokens"], 512);
+    }
+
+    #[test]
+    fn retry_after_parsing_and_backoff_calculation_are_bounded() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(parse_retry_after_ms(&headers), None);
+
+        headers.insert(reqwest::header::RETRY_AFTER, "3".parse().unwrap());
+        assert_eq!(parse_retry_after_ms(&headers), Some(3_000));
+
+        headers.insert(reqwest::header::RETRY_AFTER, "120".parse().unwrap());
+        assert_eq!(parse_retry_after_ms(&headers), Some(MAX_RETRY_DELAY_MS));
+
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "not-a-number".parse().unwrap(),
+        );
+        assert_eq!(parse_retry_after_ms(&headers), None);
+
+        assert_eq!(
+            compute_retry_delay(0, 250, None),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            compute_retry_delay(1, 250, None),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            compute_retry_delay(2, 250, None),
+            Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            compute_retry_delay(10, 250, None),
+            Duration::from_millis(MAX_RETRY_DELAY_MS)
+        );
+        assert_eq!(compute_retry_delay(0, 0, None), Duration::ZERO);
+        assert_eq!(
+            compute_retry_delay(0, 250, Some(2_000)),
+            Duration::from_millis(2_000)
+        );
+        assert_eq!(
+            compute_retry_delay(0, 250, Some(60_000)),
+            Duration::from_millis(MAX_RETRY_DELAY_MS)
+        );
+    }
+
+    #[test]
+    fn loopback_retries_429_with_retry_after_and_propagates_retry_after_on_exhaustion() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let _ = read_json_request(&mut first);
+            write!(
+                first,
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+
+            let (mut second, _) = listener.accept().unwrap();
+            let _ = read_json_request(&mut second);
+            write_json_response(
+                &mut second,
+                r#"{"content":[{"type":"text","text":"recovered"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":1}}"#,
+            );
+
+            let (mut third, _) = listener.accept().unwrap();
+            let _ = read_json_request(&mut third);
+            write!(
+                third,
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+
+        let adapter = AnthropicMessagesAdapter::new(
+            AnthropicMessagesAdapter::default_descriptor(),
+            Arc::new(StaticCredentials),
+        )
+        .unwrap();
+        let mut provider = provider_descriptor(
+            "anthropic-console",
+            &format!("http://{address}"),
+            CredentialRef {
+                credential_id: "cred".into(),
+                revision: 1,
+            },
+            DEFAULT_MODEL,
+        );
+        provider
+            .compatibility
+            .insert("max_retries".into(), json!(1));
+        provider
+            .compatibility
+            .insert("retry_base_delay_ms".into(), json!(0));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let recovered = runtime
+            .block_on(adapter.generate(
+                provider.clone(),
+                model_request(vec![AgentMessage::user("hi")]),
+            ))
+            .unwrap();
+        assert_eq!(recovered.message.content, "recovered");
+
+        provider
+            .compatibility
+            .insert("max_retries".into(), json!(0));
+        let err = runtime
+            .block_on(adapter.generate(provider, model_request(vec![AgentMessage::user("hi")])))
+            .unwrap_err();
+        assert_eq!(err.class, ProtocolErrorClass::RateLimited);
+        assert_eq!(err.retry_after_ms, Some(4_000));
+        server.join().unwrap();
     }
 }

@@ -345,6 +345,7 @@ impl MemoryRouter {
                 estimated_bytes: 0,
                 priority: 0,
                 required: false,
+                placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
             }),
             MemoryBaselinePolicy::ScopeSelected | MemoryBaselinePolicy::ProfileSelected { .. } => {
                 let active = self
@@ -385,6 +386,7 @@ impl MemoryRouter {
                     estimated_bytes: entries.iter().map(|entry| entry.text.len() as u64).sum(),
                     priority: 10,
                     required: false,
+                    placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
                 })
             }
         }
@@ -414,6 +416,7 @@ impl MemoryRouter {
                     estimated_bytes: summary.len() as u64,
                     priority: 5,
                     required: false,
+                    placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
                 })
             }
             MemoryOpportunityMode::HintOnly
@@ -438,6 +441,7 @@ impl MemoryRouter {
                     estimated_bytes: summary.len() as u64,
                     priority: 1,
                     required: false,
+                    placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
                 })
             }
         }

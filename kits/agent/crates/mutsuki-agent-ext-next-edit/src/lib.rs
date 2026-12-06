@@ -1141,6 +1141,7 @@ impl ContextProvider for SharedNextEditService {
             estimated_bytes: 96,
             priority: 0,
             required: false,
+            placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
         })
     }
 }

@@ -51,6 +51,8 @@ pub const ADAPTER_ID: &str = "openai-compatible";
 pub const PROTOCOL: &str = "openai.chat-completions";
 pub const PLUGIN_ID: &str = "mutsuki.plugin.agent.adapter.openai-compatible";
 pub const RUNNER_ID: &str = "mutsuki.agent.adapter.openai-compatible.runner";
+pub(crate) const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 250;
+pub(crate) const MAX_RETRY_DELAY_MS: u64 = 10_000;
 
 #[derive(Clone)]
 pub struct OpenAiCompatibleAdapter {
@@ -134,6 +136,11 @@ impl OpenAiCompatibleAdapter {
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .min(3);
+        let retry_base_delay_ms = provider
+            .compatibility
+            .get("retry_base_delay_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_RETRY_BASE_DELAY_MS);
         let payload = payload(request, stream, &provider.compatibility)?;
         for attempt in 0..=retries {
             let mut builder = self.client.post(endpoint.clone()).json(&payload);
@@ -147,19 +154,23 @@ impl OpenAiCompatibleAdapter {
                 builder = builder.header(name, value);
             }
             let sent = if stream {
-                match tokio::time::timeout(Duration::from_millis(timeout_ms), builder.send()).await
+                if let Ok(res) =
+                    tokio::time::timeout(Duration::from_millis(timeout_ms), builder.send()).await
                 {
-                    Ok(res) => res,
-                    Err(_) => {
-                        if attempt < retries {
-                            continue;
+                    res
+                } else {
+                    if attempt < retries {
+                        let delay = compute_retry_delay(attempt, retry_base_delay_ms, None);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
                         }
-                        return Err(error(
-                            "agent.adapter.transport",
-                            ProtocolErrorClass::Timeout,
-                            "model request timed out",
-                        ));
+                        continue;
                     }
+                    return Err(error(
+                        "agent.adapter.transport",
+                        ProtocolErrorClass::Timeout,
+                        "model request timed out",
+                    ));
                 }
             } else {
                 builder.send().await
@@ -169,10 +180,24 @@ impl OpenAiCompatibleAdapter {
                     return Ok((response, timeout_ms));
                 }
                 Ok(response) if retryable_status(response.status()) && attempt < retries => {
+                    let retry_after_ms = parse_retry_after_ms(response.headers());
+                    let delay = compute_retry_delay(attempt, retry_base_delay_ms, retry_after_ms);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                     continue;
                 }
-                Ok(response) => return Err(status_error(response.status())),
+                Ok(response) => {
+                    let retry_after_ms = parse_retry_after_ms(response.headers());
+                    let mut err = status_error(response.status());
+                    err.retry_after_ms = retry_after_ms;
+                    return Err(err);
+                }
                 Err(err) if (err.is_timeout() || err.is_connect()) && attempt < retries => {
+                    let delay = compute_retry_delay(attempt, retry_base_delay_ms, None);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                     continue;
                 }
                 Err(err) => return Err(transport_error(&err)),
@@ -1150,6 +1175,35 @@ pub(crate) fn retryable_status(status: StatusCode) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
 
+pub(crate) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let seconds = raw.parse::<u64>().ok()?;
+    Some(seconds.saturating_mul(1_000).min(MAX_RETRY_DELAY_MS))
+}
+
+pub(crate) fn compute_retry_delay(
+    attempt: u64,
+    base_delay_ms: u64,
+    retry_after_ms: Option<u64>,
+) -> Duration {
+    if let Some(ms) = retry_after_ms {
+        return Duration::from_millis(ms.min(MAX_RETRY_DELAY_MS));
+    }
+    if base_delay_ms == 0 {
+        return Duration::ZERO;
+    }
+    let shift = u32::try_from(attempt).unwrap_or(u32::MAX).min(16);
+    let multiplier = 1_u64.checked_shl(shift).unwrap_or(u64::MAX);
+    let delay_ms = base_delay_ms
+        .saturating_mul(multiplier)
+        .min(MAX_RETRY_DELAY_MS);
+    Duration::from_millis(delay_ms)
+}
+
 pub(crate) fn status_error(status: StatusCode) -> ProtocolError {
     let class = match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ProtocolErrorClass::Authentication,
@@ -1961,5 +2015,127 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trailing_context_stays_after_transcript_in_chat_completions_payload() {
+        let transcript = vec![
+            AgentMessage::user("turn 1"),
+            AgentMessage::assistant("answer 1"),
+            AgentMessage::user("turn 2"),
+        ];
+        let injections = vec![
+            mutsuki_agent_contracts::ContextInjection::new(
+                "stable prefix instructions",
+                mutsuki_agent_contracts::ContextProvenance::new("prompt", "prompt", "sys", "1"),
+            ),
+            mutsuki_agent_contracts::ContextInjection::trailing(
+                "volatile trailing context",
+                mutsuki_agent_contracts::ContextProvenance::new(
+                    "provider",
+                    "context_provider",
+                    "status",
+                    "2",
+                ),
+            ),
+        ];
+        let mut req = request();
+        req.request.messages =
+            mutsuki_agent_contracts::apply_injections_to_messages(&injections, &transcript);
+        let built = payload(req, false, &BTreeMap::new()).unwrap();
+        let msgs = built["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[0]["content"], "stable prefix instructions");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[1]["content"], "turn 1");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["content"], "answer 1");
+        assert_eq!(msgs[3]["role"], "system");
+        assert_eq!(msgs[3]["content"], "volatile trailing context");
+        assert_eq!(msgs[4]["role"], "user");
+        assert_eq!(msgs[4]["content"], "turn 2");
+    }
+
+    #[test]
+    fn retry_after_parsing_and_backoff_calculation_are_bounded() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(parse_retry_after_ms(&headers), None);
+
+        headers.insert(reqwest::header::RETRY_AFTER, "2".parse().unwrap());
+        assert_eq!(parse_retry_after_ms(&headers), Some(2_000));
+
+        headers.insert(reqwest::header::RETRY_AFTER, "99".parse().unwrap());
+        assert_eq!(parse_retry_after_ms(&headers), Some(MAX_RETRY_DELAY_MS));
+
+        headers.insert(reqwest::header::RETRY_AFTER, "invalid".parse().unwrap());
+        assert_eq!(parse_retry_after_ms(&headers), None);
+
+        assert_eq!(
+            compute_retry_delay(0, 250, None),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            compute_retry_delay(1, 250, None),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            compute_retry_delay(2, 250, None),
+            Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            compute_retry_delay(12, 250, None),
+            Duration::from_millis(MAX_RETRY_DELAY_MS)
+        );
+        assert_eq!(compute_retry_delay(0, 0, None), Duration::ZERO);
+        assert_eq!(
+            compute_retry_delay(0, 250, Some(1_500)),
+            Duration::from_millis(1_500)
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_429_respects_retry_after_and_propagates_retry_after_on_exhaustion() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut bytes = [0_u8; 8192];
+                let _ = stream.read(&mut bytes).unwrap();
+                let response = match idx {
+                    0 => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    1 => {
+                        let body = json!({
+                            "choices": [{"finish_reason": "stop", "message": {"content": "retried-ok"}}],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    _ => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+
+        let adapter =
+            OpenAiCompatibleAdapter::new(descriptor(), Arc::new(TestCredentials)).unwrap();
+        let mut p = provider(format!("http://{address}/v1"));
+        p.compatibility.insert("max_retries".into(), json!(1));
+        p.compatibility
+            .insert("retry_base_delay_ms".into(), json!(0));
+        let ok = adapter.generate(p.clone(), request()).await.unwrap();
+        assert_eq!(ok.message.content, "retried-ok");
+
+        p.compatibility.insert("max_retries".into(), json!(0));
+        let err = adapter.generate(p, request()).await.unwrap_err();
+        assert_eq!(err.class, ProtocolErrorClass::RateLimited);
+        assert_eq!(err.retry_after_ms, Some(5_000));
+        server.join().unwrap();
     }
 }

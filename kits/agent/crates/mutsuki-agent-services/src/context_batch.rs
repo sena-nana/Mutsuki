@@ -45,6 +45,7 @@ impl ContextProviderBatchPlan {
                 turn_id: request.turn_id.clone(),
                 provider_id: provider.provider_id.clone(),
                 input: provider.input.clone(),
+                query: provider.query.clone().or_else(|| request.query.clone()),
             })
             .map_err(|error| AgentError::invalid_input(error.to_string()))?;
             let mut task = Task::new(
@@ -141,6 +142,7 @@ impl ContextProviderBatchPlan {
                             source_version: self.request.session_version.0.to_string(),
                         },
                         required: provider.required,
+                        placement: result.placement,
                     });
                 }
                 Some(Err(error)) if provider.required => {
@@ -191,7 +193,8 @@ fn required_provider_failure(provider_id: &str, error: AgentError) -> AgentError
 #[cfg(test)]
 mod tests {
     use mutsuki_agent_contracts::{
-        ContextPriority, ContextProviderSpec, ResourceRef, SessionVersion,
+        ContextInjectionPlacement, ContextPriority, ContextProviderSpec, ResourceRef,
+        SessionVersion,
     };
     use mutsuki_runtime_contracts::{
         ResourceAccess, ResourceId, ResourceLifetime, ResourceSealState, ResourceSemantic,
@@ -211,14 +214,17 @@ mod tests {
                     priority: ContextPriority::Required,
                     required: true,
                     input: json!({"query": "symbol"}),
+                    query: None,
                 },
                 ContextProviderSpec {
                     provider_id: "optional-memory".into(),
                     priority: ContextPriority::Low,
                     required: false,
                     input: json!(null),
+                    query: None,
                 },
             ],
+            query: Some("find symbol".into()),
         }
     }
 
@@ -254,6 +260,9 @@ mod tests {
             task.protocol_id == AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL
                 && task.correlation_id.as_deref() == Some("turn")
         }));
+        let dispatched: ContextProviderRequest =
+            serde_json::from_value(plan.batch.tasks[0].payload.clone().into()).unwrap();
+        assert_eq!(dispatched.query.as_deref(), Some("find symbol"));
         let resolved = plan
             .resolve(
                 ContextBudget {
@@ -272,6 +281,7 @@ mod tests {
                             estimated_bytes: LARGE_CONTEXT_RESULT_BYTES + 1,
                             priority: 0,
                             required: true,
+                            placement: ContextInjectionPlacement::Trailing,
                         }),
                     },
                     ContextProviderCompletion {
@@ -287,6 +297,13 @@ mod tests {
             ContextDecisionKind::DroppedOptionalProviderFailure
         );
         assert!(resolved.items[0].details.is_some());
+        assert_eq!(
+            resolved.items[0].placement,
+            ContextInjectionPlacement::Trailing
+        );
+        let injections = mutsuki_agent_contracts::injections_from_context_plan(&resolved);
+        assert_eq!(injections.len(), 1);
+        assert_eq!(injections[0].placement, ContextInjectionPlacement::Trailing);
     }
 
     #[test]
@@ -319,6 +336,7 @@ mod tests {
                         estimated_bytes: LARGE_CONTEXT_RESULT_BYTES + 1,
                         priority: 0,
                         required: true,
+                        placement: ContextInjectionPlacement::Prefix,
                     }),
                 }],
             )

@@ -13,13 +13,14 @@ use mutsuki_agent_contracts::{
     AgentContentPart, AgentMessage, AgentModelGenerateResult, AgentModelStopReason, AgentRole,
     AgentToolCall, AgentToolResultMetadata, AgentUsage, ModelCapability, ModelGenerateRequest,
     ModelProtocolAdapterDescriptor, ProtocolError, ProtocolErrorClass, ProviderInstanceDescriptor,
+    is_trailing_context_message,
 };
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
 
 use crate::{
-    error, format_document_text_block, install_crypto_provider, retryable_status, status_error,
-    transport_error,
+    DEFAULT_RETRY_BASE_DELAY_MS, compute_retry_delay, error, format_document_text_block,
+    install_crypto_provider, parse_retry_after_ms, retryable_status, status_error, transport_error,
 };
 
 pub const ADAPTER_ID: &str = "openai-responses";
@@ -116,6 +117,11 @@ impl OpenAiResponsesAdapter {
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .min(3);
+        let retry_base_delay_ms = provider
+            .compatibility
+            .get("retry_base_delay_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_RETRY_BASE_DELAY_MS);
         let payload = responses_payload(request)?;
         for attempt in 0..=retries {
             let mut builder = self
@@ -138,10 +144,24 @@ impl OpenAiResponsesAdapter {
                     });
                 }
                 Ok(response) if retryable_status(response.status()) && attempt < retries => {
+                    let retry_after_ms = parse_retry_after_ms(response.headers());
+                    let delay = compute_retry_delay(attempt, retry_base_delay_ms, retry_after_ms);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                     continue;
                 }
-                Ok(response) => return Err(status_error(response.status())),
+                Ok(response) => {
+                    let retry_after_ms = parse_retry_after_ms(response.headers());
+                    let mut err = status_error(response.status());
+                    err.retry_after_ms = retry_after_ms;
+                    return Err(err);
+                }
                 Err(err) if (err.is_timeout() || err.is_connect()) && attempt < retries => {
+                    let delay = compute_retry_delay(attempt, retry_base_delay_ms, None);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                     continue;
                 }
                 Err(err) => return Err(transport_error(&err)),
@@ -212,7 +232,9 @@ fn responses_payload(value: ModelGenerateRequest) -> Result<Value, ProtocolError
 
     for message in &value.request.messages {
         match message.role {
-            AgentRole::System if instructions.is_none() => {
+            AgentRole::System
+                if instructions.is_none() && !is_trailing_context_message(message) =>
+            {
                 instructions = Some(message.content.clone());
             }
             AgentRole::System => input.push(json!({"role": "system", "content": message.content})),
@@ -829,5 +851,36 @@ mod tests {
                 .contains("<document name=\"readme.md\">\n# Title\n</document>")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn responses_does_not_hoist_trailing_context_into_top_level_instructions() {
+        let transcript = vec![
+            AgentMessage::user("turn 1"),
+            AgentMessage::assistant("reply 1"),
+            AgentMessage::user("turn 2"),
+        ];
+        let injections = vec![mutsuki_agent_contracts::ContextInjection::trailing(
+            "volatile turn context",
+            mutsuki_agent_contracts::ContextProvenance::new(
+                "provider",
+                "context_provider",
+                "status",
+                "1",
+            ),
+        )];
+        let mut req = sample_request();
+        req.request.messages =
+            mutsuki_agent_contracts::apply_injections_to_messages(&injections, &transcript);
+
+        let payload = responses_payload(req).unwrap();
+        assert!(payload.get("instructions").is_none());
+        let input = payload["input"].as_array().unwrap();
+        assert_eq!(input.len(), 4);
+        assert_eq!(input[0]["content"], "turn 1");
+        assert_eq!(input[1]["content"], "reply 1");
+        assert_eq!(input[2]["role"], "system");
+        assert_eq!(input[2]["content"], "volatile turn context");
+        assert_eq!(input[3]["content"], "turn 2");
     }
 }

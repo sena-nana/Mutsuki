@@ -123,6 +123,7 @@ impl ContextProvider for ConformancePlugin {
             estimated_bytes: 32,
             priority: 0,
             required: false,
+            placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
         })
     }
 }

@@ -4,7 +4,7 @@ use mutsuki_agent_contracts::{
     AgentBudget, AgentContextPolicy, AgentError, AgentKnowledgePolicy, AgentPermissionPolicy,
     AgentPersistenceDistributionPolicy, AgentProfilePlugin, AgentPromptFragment,
     AgentProtocolAdapterSelection, AgentProviderInstance, AgentRuntimeMode, AgentRuntimePolicy,
-    AgentRuntimeProfile, AgentSkillPolicy,
+    AgentRuntimeProfile, AgentSkillPolicy, ApprovalDenialPolicy,
 };
 
 pub struct AgentRuntimeProfileBuilder {
@@ -25,6 +25,7 @@ impl AgentRuntimeProfileBuilder {
                 prompt_fragments: Vec::new(),
                 context: AgentContextPolicy::default(),
                 permissions: AgentPermissionPolicy::default(),
+                approval_denial_policy: ApprovalDenialPolicy::default(),
                 budget: AgentBudget::default(),
                 persistence_distribution: AgentPersistenceDistributionPolicy::default(),
                 skill: Default::default(),
@@ -41,6 +42,11 @@ impl AgentRuntimeProfileBuilder {
 
     pub fn runtime_policy(mut self, policy: AgentRuntimePolicy) -> Self {
         self.profile.runtime = policy;
+        self
+    }
+
+    pub fn approval_denial_policy(mut self, policy: ApprovalDenialPolicy) -> Self {
+        self.profile.approval_denial_policy = policy;
         self
     }
 

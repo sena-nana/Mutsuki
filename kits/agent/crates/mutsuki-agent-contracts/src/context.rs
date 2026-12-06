@@ -14,6 +14,7 @@ pub const CONTEXT_SOURCE_KNOWLEDGE: &str = "knowledge";
 pub const CONTEXT_SOURCE_PROMPT: &str = "prompt";
 pub const CONTEXT_SOURCE_PROVIDER: &str = "context_provider";
 pub const AGENT_MESSAGE_CONTEXT_INJECTIONS_META: &str = "context_injections";
+pub const AGENT_MESSAGE_CONTEXT_PLACEMENT_META: &str = "mutsuki.context_placement";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextBudget {
@@ -94,10 +95,55 @@ impl ContextProvenance {
     }
 }
 
+/// Controls where an injected context block is positioned in the model message
+/// sequence. `Prefix` injections are prepended ahead of the transcript (for
+/// cache-stable system instructions), while `Trailing` injections are placed
+/// after prior transcript history so volatile turn context does not invalidate
+/// prompt prefix caches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextInjectionPlacement {
+    #[default]
+    Prefix,
+    Trailing,
+}
+
+impl ContextInjectionPlacement {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prefix => "prefix",
+            Self::Trailing => "trailing",
+        }
+    }
+}
+
+/// Reads the context placement metadata tag from a projected `AgentMessage`.
+pub fn message_context_placement(message: &AgentMessage) -> Option<ContextInjectionPlacement> {
+    message
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.get(AGENT_MESSAGE_CONTEXT_PLACEMENT_META))
+        .and_then(Value::as_str)
+        .and_then(|value| match value {
+            "prefix" => Some(ContextInjectionPlacement::Prefix),
+            "trailing" => Some(ContextInjectionPlacement::Trailing),
+            _ => None,
+        })
+}
+
+/// Returns true when `message` is a system message tagged for trailing
+/// placement after prior transcript history.
+pub fn is_trailing_context_message(message: &AgentMessage) -> bool {
+    message.role == AgentRole::System
+        && message_context_placement(message) == Some(ContextInjectionPlacement::Trailing)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextInjection {
     pub text: String,
     pub provenance: ContextProvenance,
+    #[serde(default)]
+    pub placement: ContextInjectionPlacement,
 }
 
 impl ContextInjection {
@@ -105,7 +151,21 @@ impl ContextInjection {
         Self {
             text: text.into(),
             provenance,
+            placement: ContextInjectionPlacement::Prefix,
         }
+    }
+
+    pub fn trailing(text: impl Into<String>, provenance: ContextProvenance) -> Self {
+        Self {
+            text: text.into(),
+            provenance,
+            placement: ContextInjectionPlacement::Trailing,
+        }
+    }
+
+    pub fn with_placement(mut self, placement: ContextInjectionPlacement) -> Self {
+        self.placement = placement;
+        self
     }
 }
 
@@ -117,6 +177,8 @@ pub struct AgentMessageContextInjection {
     pub text: String,
     #[serde(default)]
     pub source_id: String,
+    #[serde(default)]
+    pub placement: ContextInjectionPlacement,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -132,6 +194,8 @@ pub struct ContextItemRef {
     pub provenance: ContextProvenance,
     #[serde(default)]
     pub required: bool,
+    #[serde(default)]
+    pub placement: ContextInjectionPlacement,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -141,6 +205,8 @@ pub struct ContextProviderSpec {
     pub required: bool,
     #[serde(default)]
     pub input: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -149,6 +215,8 @@ pub struct ContextProviderBatchRequest {
     pub turn_id: String,
     pub session_version: SessionVersion,
     pub providers: Vec<ContextProviderSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,17 +363,28 @@ impl AgentContext {
     }
 }
 
-/// Prepends injection texts as system messages so the model request matches the
-/// session log projection.
+/// Applies context injections to a transcript so the model request matches the
+/// session log projection. `Prefix` injections are prepended at index 0 ahead
+/// of the transcript; `Trailing` injections are placed after prior transcript
+/// history right before a trailing user message (or appended at the end) with
+/// `AGENT_MESSAGE_CONTEXT_PLACEMENT_META` set to `"trailing"`.
 pub fn apply_injections_to_messages(
     injections: &[ContextInjection],
     transcript: &[AgentMessage],
 ) -> Vec<AgentMessage> {
     let mut messages = transcript.to_vec();
-    for injection in injections.iter().rev() {
+    let mut prefix_injections = Vec::new();
+    let mut trailing_injections = Vec::new();
+    for injection in injections {
         if injection.text.trim().is_empty() {
             continue;
         }
+        match injection.placement {
+            ContextInjectionPlacement::Prefix => prefix_injections.push(injection),
+            ContextInjectionPlacement::Trailing => trailing_injections.push(injection),
+        }
+    }
+    for injection in prefix_injections.into_iter().rev() {
         if messages
             .iter()
             .any(|message| message.role == AgentRole::System && message.content == injection.text)
@@ -313,6 +392,29 @@ pub fn apply_injections_to_messages(
             continue;
         }
         messages.insert(0, AgentMessage::system(injection.text.clone()));
+    }
+    if !trailing_injections.is_empty() {
+        let mut insert_at = if messages
+            .last()
+            .is_some_and(|message| message.role == AgentRole::User)
+        {
+            messages.len() - 1
+        } else {
+            messages.len()
+        };
+        for injection in trailing_injections {
+            if messages.iter().any(|message| {
+                message.role == AgentRole::System && message.content == injection.text
+            }) {
+                continue;
+            }
+            let mut message = AgentMessage::system(injection.text.clone());
+            message.metadata = Some(serde_json::json!({
+                AGENT_MESSAGE_CONTEXT_PLACEMENT_META: ContextInjectionPlacement::Trailing.as_str(),
+            }));
+            messages.insert(insert_at, message);
+            insert_at += 1;
+        }
     }
     messages
 }
@@ -350,6 +452,7 @@ pub fn injections_from_user_metadata(
                 entry.text,
                 ContextProvenance::new(provider_id, entry.source_kind, source_id, source_version),
             )
+            .with_placement(entry.placement)
         })
         .collect()
 }
@@ -358,7 +461,10 @@ pub fn injections_from_context_plan(plan: &ContextPlan) -> Vec<ContextInjection>
     plan.items
         .iter()
         .filter(|item| !item.summary.trim().is_empty())
-        .map(|item| ContextInjection::new(item.summary.clone(), item.provenance.clone()))
+        .map(|item| {
+            ContextInjection::new(item.summary.clone(), item.provenance.clone())
+                .with_placement(item.placement)
+        })
         .collect()
 }
 
@@ -401,6 +507,7 @@ mod tests {
                     "3",
                 ),
                 required: false,
+                placement: ContextInjectionPlacement::Prefix,
             }],
             decisions: Vec::new(),
             total_tokens: 8,
@@ -431,6 +538,194 @@ mod tests {
         assert_eq!(
             model.last().map(|message| message.content.as_str()),
             Some("hello")
+        );
+    }
+
+    #[test]
+    fn trailing_injections_stay_after_transcript_history_and_preserve_prefix_defaults() {
+        let mut turn2_user = AgentMessage::user("fix the failing test");
+        turn2_user.metadata = Some(json!({
+            AGENT_MESSAGE_CONTEXT_INJECTIONS_META: [
+                {"source_kind": CONTEXT_SOURCE_PERSONA, "text": "stable system prompt"},
+                {"source_kind": CONTEXT_SOURCE_PROVIDER, "text": "active editor state", "source_id": "editor", "placement": "trailing"}
+            ]
+        }));
+        let transcript = vec![
+            AgentMessage::user("first question"),
+            AgentMessage::assistant("first answer"),
+            turn2_user,
+        ];
+        let mut injections = injections_from_user_metadata(&transcript, "ctx.turn", "4");
+        assert_eq!(injections.len(), 2);
+        assert_eq!(injections[0].placement, ContextInjectionPlacement::Prefix);
+        assert_eq!(injections[1].placement, ContextInjectionPlacement::Trailing);
+
+        let plan = ContextPlan {
+            session_id: "s".into(),
+            turn_id: "t".into(),
+            session_version: SessionVersion(4),
+            budget: ContextBudget::default(),
+            items: vec![
+                ContextItemRef {
+                    item_id: "provider:rules".into(),
+                    category: "provider".into(),
+                    summary: "workspace policy".into(),
+                    details: None,
+                    priority: ContextPriority::High,
+                    estimated_tokens: 4,
+                    estimated_bytes: 16,
+                    provenance: ContextProvenance::new(
+                        "provider.rules",
+                        CONTEXT_SOURCE_PROVIDER,
+                        "rules",
+                        "4",
+                    ),
+                    required: false,
+                    placement: ContextInjectionPlacement::Prefix,
+                },
+                ContextItemRef {
+                    item_id: "provider:status".into(),
+                    category: "provider".into(),
+                    summary: "branch dirty (2 files)".into(),
+                    details: None,
+                    priority: ContextPriority::Normal,
+                    estimated_tokens: 6,
+                    estimated_bytes: 24,
+                    provenance: ContextProvenance::new(
+                        "provider.status",
+                        CONTEXT_SOURCE_PROVIDER,
+                        "status",
+                        "4",
+                    ),
+                    required: false,
+                    placement: ContextInjectionPlacement::Trailing,
+                },
+            ],
+            decisions: Vec::new(),
+            total_tokens: 10,
+            total_bytes: 40,
+            stable_hash: "h".into(),
+        };
+        injections.extend(injections_from_context_plan(&plan));
+        let context = AgentContext {
+            profile_id: "p".into(),
+            messages: transcript.clone(),
+            tools: Vec::new(),
+            memories: Vec::new(),
+            rendered_prompt: None,
+            injections: injections.clone(),
+            context_plan: Some(plan),
+            preparation_usage: crate::AgentUsage::default(),
+            preparation_cost_microunits: 0,
+        };
+        let model = context.model_messages();
+        assert_eq!(model.len(), 7);
+        assert_eq!(model[0].role, AgentRole::System);
+        assert_eq!(model[0].content, "stable system prompt");
+        assert!(!is_trailing_context_message(&model[0]));
+        assert_eq!(model[1].role, AgentRole::System);
+        assert_eq!(model[1].content, "workspace policy");
+        assert!(!is_trailing_context_message(&model[1]));
+        assert_eq!(model[2].content, "first question");
+        assert_eq!(model[3].content, "first answer");
+        assert_eq!(model[4].role, AgentRole::System);
+        assert_eq!(model[4].content, "active editor state");
+        assert!(is_trailing_context_message(&model[4]));
+        assert_eq!(model[5].role, AgentRole::System);
+        assert_eq!(model[5].content, "branch dirty (2 files)");
+        assert!(is_trailing_context_message(&model[5]));
+        assert_eq!(model[6].role, AgentRole::User);
+        assert_eq!(model[6].content, "fix the failing test");
+    }
+
+    #[test]
+    fn trailing_injections_append_at_end_when_transcript_has_no_trailing_user() {
+        let injections = vec![
+            ContextInjection::new(
+                "stable system prompt",
+                ContextProvenance::new("prompt", CONTEXT_SOURCE_PROMPT, "sys", "1"),
+            ),
+            ContextInjection::trailing(
+                "active editor state",
+                ContextProvenance::new("provider.editor", CONTEXT_SOURCE_PROVIDER, "editor", "4"),
+            ),
+            ContextInjection::trailing(
+                "branch dirty (2 files)",
+                ContextProvenance::new("provider.status", CONTEXT_SOURCE_PROVIDER, "status", "4"),
+            ),
+        ];
+        let tool_transcript = vec![
+            AgentMessage::user("first question"),
+            AgentMessage::assistant("calling tool"),
+            AgentMessage {
+                role: AgentRole::Tool,
+                content: "tool output".into(),
+                name: Some("read".into()),
+                metadata: None,
+                parts: Vec::new(),
+            },
+        ];
+        let after_tool = apply_injections_to_messages(&injections, &tool_transcript);
+        assert_eq!(after_tool.len(), 6);
+        assert_eq!(after_tool[0].content, "stable system prompt");
+        assert!(!is_trailing_context_message(&after_tool[0]));
+        assert_eq!(after_tool[1].content, "first question");
+        assert_eq!(after_tool[2].content, "calling tool");
+        assert_eq!(after_tool[3].content, "tool output");
+        assert_eq!(after_tool[4].content, "active editor state");
+        assert!(is_trailing_context_message(&after_tool[4]));
+        assert_eq!(after_tool[5].content, "branch dirty (2 files)");
+        assert!(is_trailing_context_message(&after_tool[5]));
+    }
+
+    #[test]
+    fn legacy_json_without_placement_or_query_deserializes_with_defaults() {
+        let injection: ContextInjection = serde_json::from_value(json!({
+            "text": "rules",
+            "provenance": {
+                "provider_id": "p",
+                "source_kind": "prompt",
+                "source_id": "s",
+                "source_version": "1"
+            }
+        }))
+        .unwrap();
+        assert_eq!(injection.placement, ContextInjectionPlacement::Prefix);
+
+        let batch: ContextProviderBatchRequest = serde_json::from_value(json!({
+            "session_id": "s",
+            "turn_id": "t",
+            "session_version": 1,
+            "providers": [
+                {
+                    "provider_id": "search",
+                    "priority": "normal",
+                    "required": false
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(batch.query, None);
+        assert_eq!(batch.providers[0].query, None);
+
+        let provider_result: crate::ContextProviderResult = serde_json::from_value(json!({
+            "provider_id": "search",
+            "summary": "result",
+            "estimated_tokens": 4,
+            "priority": 0,
+            "required": false
+        }))
+        .unwrap();
+        assert_eq!(provider_result.placement, ContextInjectionPlacement::Prefix);
+
+        let run_req: crate::AgentRunRequest = serde_json::from_value(json!({
+            "profile_id": "p",
+            "messages": []
+        }))
+        .unwrap();
+        assert_eq!(
+            run_req.approval_denial_policy,
+            crate::ApprovalDenialPolicy::CancelRun
         );
     }
 }

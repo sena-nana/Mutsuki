@@ -265,8 +265,8 @@ mod tests {
     use mutsuki_agent_contracts::{
         AGENT_RUN_PROTOCOL, AgentEvent, AgentMessage, AgentRunRequest, AgentRunResult,
         AgentRunStatus, AgentSessionCreateRequest, AgentSessionGetRequest, AgentToolDescriptor,
-        AgentToolExecution, ContextBudget, CredentialRef, InteractionKind, InteractionResolution,
-        PermissionDecision, PermissionDecisionKind,
+        AgentToolExecution, ApprovalDenialPolicy, ContextBudget, CredentialRef, InteractionKind,
+        InteractionResolution, PermissionDecision, PermissionDecisionKind,
     };
     use mutsuki_agent_sdk::orchestration_runner;
     use mutsuki_agent_services::AgentRuntimeProfileBuilder;
@@ -865,6 +865,268 @@ mod tests {
         assert!(result.steps.iter().any(|step| step.step_index == 2));
         assert_eq!(model_calls.load(Ordering::SeqCst), 5);
         assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
+        model_server.join().expect("model server assertions pass");
+    }
+
+    #[test]
+    fn approval_denial_policy_supports_cancel_run_default_and_continue_with_tool_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener binds");
+        let endpoint = format!(
+            "http://{}",
+            listener.local_addr().expect("loopback addr resolves")
+        );
+        let model_calls = Arc::new(AtomicUsize::new(0));
+        let server_model_calls = Arc::clone(&model_calls);
+        let model_server = std::thread::spawn(move || {
+            // Session 1 (CancelRun default): model asks for tool; user rejects -> no second model call.
+            let (mut s1_first, _) = listener.accept().expect("s1 first request");
+            server_model_calls.fetch_add(1, Ordering::SeqCst);
+            let _ = read_json_request(&mut s1_first);
+            write_json_response(
+                &mut s1_first,
+                r#"{"content":[{"type":"tool_use","id":"call-cancel","name":"workspace.write","input":{"path":"a.txt"}}],"stop_reason":"tool_use","usage":{"input_tokens":3,"output_tokens":2}}"#,
+            );
+
+            // Session 2 (ContinueWithToolError): model asks for tool; user rejects ->
+            // model receives structured tool error result and completes cleanly in the same turn.
+            let (mut s2_first, _) = listener.accept().expect("s2 first request");
+            server_model_calls.fetch_add(1, Ordering::SeqCst);
+            let _ = read_json_request(&mut s2_first);
+            write_json_response(
+                &mut s2_first,
+                r#"{"content":[{"type":"tool_use","id":"call-pivot","name":"workspace.write","input":{"path":"b.txt"}}],"stop_reason":"tool_use","usage":{"input_tokens":3,"output_tokens":2}}"#,
+            );
+
+            let (mut s2_second, _) = listener.accept().expect("s2 second request after denial");
+            server_model_calls.fetch_add(1, Ordering::SeqCst);
+            let payload = read_json_request(&mut s2_second);
+            let msgs = payload["messages"].as_array().expect("messages array");
+            let tool_msg = msgs.last().expect("trailing tool_result user turn");
+            assert_eq!(tool_msg["role"], "user");
+            assert_eq!(tool_msg["content"][0]["type"], "tool_result");
+            assert_eq!(tool_msg["content"][0]["tool_use_id"], "call-pivot");
+            assert_eq!(tool_msg["content"][0]["is_error"], true);
+            let err_text = tool_msg["content"][0]["content"]
+                .as_str()
+                .expect("tool error content string");
+            assert!(err_text.contains("agent.approval.denied"));
+            assert!(err_text.contains("tool execution denied by user"));
+            write_json_response(
+                &mut s2_second,
+                r#"{"content":[{"type":"text","text":"Understood, skipped write and continuing safely."}],"stop_reason":"end_turn","usage":{"input_tokens":6,"output_tokens":4}}"#,
+            );
+        });
+
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let runner_tool_calls = Arc::clone(&tool_calls);
+        let mut write_tool =
+            AgentToolDescriptor::new("workspace.write", TOOL_PROTOCOL, "Write a workspace file");
+        write_tool.side_effect = mutsuki_agent_contracts::ToolSideEffect::WorkspaceWrite;
+        write_tool.requires_approval = true;
+        write_tool.input_schema = serde_json::json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"]
+        });
+
+        let adapter: Arc<dyn ModelProtocolAdapter> = Arc::new(
+            AnthropicMessagesAdapter::new(
+                AnthropicMessagesAdapter::default_descriptor(),
+                Arc::new(StaticCredential),
+            )
+            .expect("Anthropic adapter constructs"),
+        );
+        let provider_id = "anthropic-loopback-denial";
+        let model = ModelGateway::with_default_provider(provider_id);
+        model.register(Arc::new(
+            AdapterBackedModelProvider::new(
+                anthropic_provider_descriptor(
+                    provider_id,
+                    &endpoint,
+                    CredentialRef {
+                        credential_id: "loopback".into(),
+                        revision: 1,
+                    },
+                    "claude-loopback",
+                ),
+                adapter,
+                vec![write_tool.clone()],
+            )
+            .expect("adapter-backed provider constructs"),
+        ));
+        let bundle = AgentPluginBundle {
+            agent_loop: AgentLoop::default().with_default_model("claude-loopback"),
+            model,
+            ..Default::default()
+        };
+        let profile = AgentRuntimeProfileBuilder::new("denial.profile")
+            .build()
+            .expect("profile builds");
+        bundle
+            .agent_loop
+            .configure_profile(&profile)
+            .expect("profile configures AgentLoop");
+        bundle.tools.register(write_tool).expect("tool registers");
+        bundle
+            .context
+            .set_tools(bundle.tools.list(Default::default()).tools);
+
+        let deferred = Arc::new(DeferredClient::default());
+        let client: RuntimeClientRef = deferred.clone();
+        let tool_descriptor =
+            orchestration_runner("mutsuki.agent.denial.tools.runner", TOOL_PLUGIN_ID)
+                .accepts::<ReferenceToolProtocol>()
+                .build();
+        let tool_manifest = PluginBuilder::new(TOOL_PLUGIN_ID)
+            .protocol::<ReferenceToolProtocol>()
+            .runner_descriptor(tool_descriptor.clone())
+            .build()
+            .manifest;
+        let mut manifests = bundle.manifests();
+        manifests.push(tool_manifest);
+        let mut bootstrapper = RuntimeBootstrapper::new();
+        for manifest in &manifests {
+            bootstrapper.register_manifest(manifest.clone());
+        }
+        for kind in AgentRuntimeRunner::ALL {
+            bootstrapper.register_builtin_runner(bundle.runtime_runner(kind, client.clone()));
+        }
+        bootstrapper.register_async_handler(bundle.model_async_handler());
+        bootstrapper.register_builtin_runner(Box::new(TaskAwaitRunnerAdapter::new(
+            tool_descriptor,
+            client,
+            Box::new(move |_ctx, _task| {
+                let calls = Arc::clone(&runner_tool_calls);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    panic!("denied tool must never execute")
+                })
+            }),
+        )));
+        let enabled_plugins = manifests
+            .iter()
+            .map(|manifest| manifest.plugin_id.clone())
+            .collect::<Vec<_>>();
+        let runtime_profile = RuntimeProfile {
+            profile_id: "mutsuki.agent.denial.in-process".into(),
+            mode: RuntimeProfileMode::FullDev,
+            enabled_plugins: enabled_plugins.clone(),
+            bindings: BTreeMap::new(),
+            surface_bindings: BTreeMap::new(),
+            supported_extensions: Vec::new(),
+            plugin_deployments: enabled_plugins
+                .into_iter()
+                .map(|plugin_id| (plugin_id, PluginDeploymentKind::Builtin))
+                .collect(),
+            observability: Default::default(),
+            allow_dynamic_registration: false,
+            allow_hot_reload: false,
+        };
+        let runtime = bootstrapper
+            .into_host_runtime_with_config(
+                runtime_profile,
+                HostRuntimeConfig {
+                    event_driven: true,
+                    async_executor: Some(Arc::new(
+                        TokioAsyncExecutor::new(1, 32, 32, 1024 * 1024).expect("async executor"),
+                    )),
+                    ..HostRuntimeConfig::default()
+                },
+            )
+            .expect("runtime boots");
+        deferred.bind(&runtime);
+
+        let run_sync = |task_id: &str, req: AgentRunRequest| -> AgentRunResult {
+            let handle = runtime
+                .submit_task(Task::new(
+                    task_id,
+                    AGENT_RUN_PROTOCOL,
+                    serde_json::to_value(req).expect("request serializes"),
+                ))
+                .expect("task submits");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let outcome = loop {
+                if let Some(outcome) = runtime.task_outcome(&handle).expect("outcome query") {
+                    break outcome;
+                }
+                assert!(Instant::now() < deadline, "task `{task_id}` timed out");
+                std::thread::yield_now();
+            };
+            let TaskOutcome::Completed {
+                output: Some(output),
+                ..
+            } = outcome
+            else {
+                panic!("task `{task_id}` did not complete: {outcome:?}");
+            };
+            serde_json::from_value(output).expect("typed run result")
+        };
+
+        // 1. Default CancelRun policy: rejection cancels the run immediately.
+        let s1 = bundle
+            .sessions
+            .create(AgentSessionCreateRequest {
+                session_id: None,
+                profile_id: "denial.profile".into(),
+                title: Some("cancel-policy".into()),
+            })
+            .expect("s1 creates")
+            .session_id;
+        let mut s1_req =
+            AgentRunRequest::new("denial.profile", vec![AgentMessage::user("write a.txt")]);
+        s1_req.session_id = Some(s1.clone());
+        let s1_wait = run_sync("denial-s1-start", s1_req);
+        assert_eq!(s1_wait.status, AgentRunStatus::WaitingApproval);
+        let p1 = s1_wait.pending_approvals[0].clone();
+        let mut s1_resume = AgentRunRequest::new("denial.profile", Vec::new());
+        s1_resume.session_id = Some(s1);
+        s1_resume.turn_id = Some(p1.turn_id.clone());
+        s1_resume.permission_decisions = vec![PermissionDecision {
+            session_id: p1.session_id,
+            turn_id: p1.turn_id,
+            action_id: p1.action_id,
+            version: p1.version,
+            decision: PermissionDecisionKind::Rejected,
+        }];
+        let s1_done = run_sync("denial-s1-reject", s1_resume);
+        assert_eq!(s1_done.status, AgentRunStatus::Cancelled);
+
+        // 2. ContinueWithToolError policy: rejection feeds structured error to model and finishes cleanly.
+        let s2 = bundle
+            .sessions
+            .create(AgentSessionCreateRequest {
+                session_id: None,
+                profile_id: "denial.profile".into(),
+                title: Some("continue-policy".into()),
+            })
+            .expect("s2 creates")
+            .session_id;
+        let mut s2_req =
+            AgentRunRequest::new("denial.profile", vec![AgentMessage::user("write b.txt")]);
+        s2_req.session_id = Some(s2.clone());
+        s2_req.approval_denial_policy = ApprovalDenialPolicy::ContinueWithToolError;
+        let s2_wait = run_sync("denial-s2-start", s2_req);
+        assert_eq!(s2_wait.status, AgentRunStatus::WaitingApproval);
+        let p2 = s2_wait.pending_approvals[0].clone();
+        let mut s2_resume = AgentRunRequest::new("denial.profile", Vec::new());
+        s2_resume.session_id = Some(s2);
+        s2_resume.turn_id = Some(p2.turn_id.clone());
+        s2_resume.approval_denial_policy = ApprovalDenialPolicy::ContinueWithToolError;
+        s2_resume.permission_decisions = vec![PermissionDecision {
+            session_id: p2.session_id,
+            turn_id: p2.turn_id,
+            action_id: p2.action_id,
+            version: p2.version,
+            decision: PermissionDecisionKind::Rejected,
+        }];
+        let s2_done = run_sync("denial-s2-reject", s2_resume);
+        assert_eq!(s2_done.status, AgentRunStatus::Completed);
+        assert_eq!(
+            s2_done.messages.last().unwrap().content,
+            "Understood, skipped write and continuing safely."
+        );
+        assert_eq!(tool_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(model_calls.load(Ordering::SeqCst), 3);
         model_server.join().expect("model server assertions pass");
     }
 }

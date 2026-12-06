@@ -215,6 +215,7 @@ async fn execute(
                     turn_id: turn_id.clone(),
                     text: injection.text,
                     provenance: injection.provenance,
+                    placement: injection.placement,
                 },
                 "context injected",
             )
@@ -369,6 +370,7 @@ async fn execute_run(
         .as_ref()
         .map(|profile| profile.permissions.clone())
         .unwrap_or_default();
+    let approval_denial_policy = effective_approval_denial_policy(request, profile.as_ref());
     let mut messages = request.messages.clone();
     let mut model_synced_message_count = if resuming_existing_turn {
         0
@@ -586,6 +588,7 @@ async fn execute_run(
                 &pending.approvals,
                 &request.permission_decisions,
                 request.permission_mode,
+                approval_denial_policy,
             )? {
                 ApprovalResolution::Waiting => {
                     return Ok(waiting_approval_result(
@@ -887,6 +890,7 @@ async fn execute_run(
             &plan.pending,
             &request.permission_decisions,
             request.permission_mode,
+            approval_denial_policy,
         )? {
             ApprovalResolution::Waiting => {
                 attach_pending_approvals(&mut messages, &plan.pending)?;
@@ -982,8 +986,20 @@ async fn execute_run(
 struct RecoverableToolBatch {
     tool_calls: Vec<AgentToolCall>,
     approvals: std::collections::BTreeMap<String, AgentToolApproval>,
-    blocked: std::collections::BTreeSet<String>,
+    blocked: std::collections::BTreeMap<String, AgentError>,
     step_index: u32,
+}
+
+fn effective_approval_denial_policy(
+    request: &AgentRunRequest,
+    profile: Option<&AgentRuntimeProfile>,
+) -> ApprovalDenialPolicy {
+    match request.approval_denial_policy {
+        ApprovalDenialPolicy::ContinueWithToolError => ApprovalDenialPolicy::ContinueWithToolError,
+        ApprovalDenialPolicy::CancelRun => {
+            profile.map_or_default(|profile| profile.approval_denial_policy)
+        }
+    }
 }
 
 async fn execute_tool_batch_recoverably(
@@ -1005,14 +1021,14 @@ async fn execute_tool_batch_recoverably(
     attach_run_continuation(messages, continuation)?;
     let blocked_calls = tool_calls
         .iter()
-        .filter(|call| blocked.contains(&call.call_id))
+        .filter(|call| blocked.contains_key(&call.call_id))
         .cloned()
         .collect::<Vec<_>>();
     let executable = tool_calls
         .into_iter()
-        .filter(|call| !blocked.contains(&call.call_id))
+        .filter(|call| !blocked.contains_key(&call.call_id))
         .collect::<Vec<_>>();
-    append_blocked_tool_results(&blocked_calls, messages, steps, step_index)?;
+    append_blocked_tool_results(&blocked_calls, &blocked, messages, steps, step_index)?;
     if executable.is_empty() && !blocked_calls.is_empty() {
         attach_tool_execution_resume_receipt(
             messages,
@@ -1048,7 +1064,7 @@ async fn execute_tool_batch_recoverably(
         request,
         executable.clone(),
         approvals,
-        std::collections::BTreeSet::new(),
+        std::collections::BTreeMap::new(),
         messages,
         steps,
         step_index,
@@ -1080,15 +1096,21 @@ async fn execute_tool_batch_recoverably(
 
 fn append_blocked_tool_results(
     tool_calls: &[AgentToolCall],
+    blocked_errors: &std::collections::BTreeMap<String, AgentError>,
     messages: &mut Vec<AgentMessage>,
     steps: &mut Vec<AgentStepRecord>,
     step_index: u32,
 ) -> AgentResult<()> {
     for tool_call in tool_calls {
-        let error = AgentError::new(
-            "agent.permission.read_only",
-            format!("tool `{}` is blocked by read-only policy", tool_call.name),
-        );
+        let error = blocked_errors
+            .get(&tool_call.call_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                AgentError::new(
+                    "agent.permission.read_only",
+                    format!("tool `{}` is blocked by read-only policy", tool_call.name),
+                )
+            });
         messages.push(AgentMessage {
             role: AgentRole::Tool,
             content: serde_json::to_string(&error)
@@ -1099,7 +1121,7 @@ fn append_blocked_tool_results(
                     call_id: tool_call.call_id.clone(),
                     output_ref: None,
                     is_error: true,
-                    error: Some(error),
+                    error: Some(error.clone()),
                 })
                 .map_err(|error| AgentError::invalid_input(error.to_string()))?,
             ),
@@ -1112,6 +1134,7 @@ fn append_blocked_tool_results(
                 "call_id": tool_call.call_id,
                 "name": tool_call.name,
                 "is_error": true,
+                "error_code": error.code,
             })),
         });
     }
@@ -1180,14 +1203,14 @@ async fn execute_tool_batch(
     request: &AgentRunRequest,
     tool_calls: Vec<AgentToolCall>,
     mut approvals: std::collections::BTreeMap<String, AgentToolApproval>,
-    blocked: std::collections::BTreeSet<String>,
+    blocked: std::collections::BTreeMap<String, AgentError>,
     messages: &mut Vec<AgentMessage>,
     steps: &mut Vec<AgentStepRecord>,
     step_index: u32,
 ) -> AgentResult<()> {
     let executable = tool_calls
         .iter()
-        .filter(|tool_call| !blocked.contains(&tool_call.call_id))
+        .filter(|tool_call| !blocked.contains_key(&tool_call.call_id))
         .cloned()
         .collect::<Vec<_>>();
     let outcomes = ctx
@@ -1214,16 +1237,13 @@ async fn execute_tool_batch(
         })
         .collect::<AgentResult<std::collections::BTreeMap<_, _>>>()?;
     for tool_call in tool_calls {
-        let tool_result = if blocked.contains(&tool_call.call_id) {
+        let tool_result = if let Some(error) = blocked.get(&tool_call.call_id) {
             AgentToolExecuteResult {
                 call_id: Some(tool_call.call_id.clone()),
                 name: tool_call.name.clone(),
                 output: None,
                 output_ref: None,
-                error: Some(AgentError::new(
-                    "agent.permission.read_only",
-                    format!("tool `{}` is blocked by read-only policy", tool_call.name),
-                )),
+                error: Some(error.clone()),
                 approved: false,
             }
         } else {
@@ -1283,7 +1303,7 @@ async fn execute_tool_batch(
         });
         steps.push(AgentStepRecord {
             step_index,
-            kind: if blocked.contains(&tool_call.call_id) {
+            kind: if blocked.contains_key(&tool_call.call_id) {
                 "tool_blocked".into()
             } else {
                 "tool_execute".into()

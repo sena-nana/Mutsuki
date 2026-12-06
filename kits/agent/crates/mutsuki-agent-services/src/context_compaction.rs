@@ -200,6 +200,7 @@ fn compacted_item(result: CompactionResult) -> ContextItemRef {
         estimated_bytes,
         provenance: result.provenance,
         required: true,
+        placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
     }
 }
 
@@ -220,6 +221,7 @@ fn fallback_item(source_snapshot: ResourceRef, version: SessionVersion) -> Conte
             source_version: version.0.to_string(),
         },
         required: true,
+        placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
     }
 }
 
@@ -286,6 +288,7 @@ mod tests {
                 source_version: "1".into(),
             },
             required: true,
+            placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
         }
     }
 

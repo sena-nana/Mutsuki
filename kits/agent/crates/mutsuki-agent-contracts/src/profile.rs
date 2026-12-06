@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{AgentBudget, AgentKnowledgePolicy, AgentSkillPolicy, CredentialRef, ToolSideEffect};
+use crate::{
+    AgentBudget, AgentKnowledgePolicy, AgentSkillPolicy, ApprovalDenialPolicy, CredentialRef,
+    ToolSideEffect,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -136,6 +139,8 @@ pub struct AgentRuntimeProfile {
     pub context: AgentContextPolicy,
     #[serde(default)]
     pub permissions: AgentPermissionPolicy,
+    #[serde(default)]
+    pub approval_denial_policy: ApprovalDenialPolicy,
     #[serde(default)]
     pub budget: AgentBudget,
     #[serde(default)]

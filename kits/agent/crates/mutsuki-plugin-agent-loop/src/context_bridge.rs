@@ -123,6 +123,7 @@ pub(crate) fn context_build_request(
             priority: ContextPriority::Normal,
             required: false,
             input: profile.context.provider_options.clone(),
+            query: last_user.clone(),
         })
         .collect();
     if let (Some(tenant_id), Some(workspace_id), Some(query)) = (
@@ -930,5 +931,55 @@ mod tests {
         assert_eq!(effective_session_version(7, 2), 7);
         // On ephemeral runs without event commits, message count remains a non-zero floor.
         assert_eq!(effective_session_version(0, 3), 3);
+    }
+
+    #[test]
+    fn context_build_request_forwards_latest_user_query_to_providers() {
+        let profile = mutsuki_agent_services::AgentRuntimeProfileBuilder::new("search")
+            .mode(AgentRuntimeMode::Test)
+            .provider(AgentProviderInstance {
+                instance_id: "primary".into(),
+                adapter_id: "openai-compatible".into(),
+                credential_ref: None,
+                capability_tags: Vec::new(),
+                endpoint_profile: None,
+                test_only: true,
+            })
+            .adapter(AgentProtocolAdapterSelection {
+                protocol_family: "openai-compatible".into(),
+                adapter_id: "openai-compatible".into(),
+                provider_instance_id: "primary".into(),
+                model: "gpt-4.1".into(),
+                fallback_provider_instance_ids: Vec::new(),
+            })
+            .context_policy(AgentContextPolicy {
+                provider_ids: vec!["provider.memory".into(), "provider.rag".into()],
+                ..AgentContextPolicy::default()
+            })
+            .build()
+            .expect("test profile builds");
+        let messages = vec![
+            AgentMessage::user("earlier query"),
+            AgentMessage::assistant("earlier answer"),
+            AgentMessage::user("latest search query"),
+        ];
+        let request = AgentRunRequest::new("search", messages.clone());
+        let build = context_build_request(
+            &request,
+            messages,
+            "turn-2".into(),
+            None,
+            Some(&profile),
+            Some(SessionVersion(2)),
+        );
+        assert_eq!(build.providers.len(), 2);
+        assert_eq!(
+            build.providers[0].query.as_deref(),
+            Some("latest search query")
+        );
+        assert_eq!(
+            build.providers[1].query.as_deref(),
+            Some("latest search query")
+        );
     }
 }

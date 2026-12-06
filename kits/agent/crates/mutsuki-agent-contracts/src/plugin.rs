@@ -61,6 +61,8 @@ pub struct ContextProviderRequest {
     pub provider_id: String,
     #[serde(default)]
     pub input: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -74,6 +76,8 @@ pub struct ContextProviderResult {
     pub estimated_bytes: u64,
     pub priority: i32,
     pub required: bool,
+    #[serde(default)]
+    pub placement: crate::ContextInjectionPlacement,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

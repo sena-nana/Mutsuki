@@ -1273,6 +1273,7 @@ impl ContextProvider for SharedComputerUseService {
             estimated_bytes: 96,
             priority: 0,
             required: false,
+            placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
         })
     }
 }

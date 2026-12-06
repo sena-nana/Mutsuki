@@ -223,6 +223,8 @@ pub enum AgentEvent {
         turn_id: String,
         text: String,
         provenance: crate::ContextProvenance,
+        #[serde(default)]
+        placement: crate::ContextInjectionPlacement,
     },
     ContextStatus {
         turn_id: String,

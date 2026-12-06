@@ -10,13 +10,13 @@ pub(crate) enum ApprovalResolution {
     Stopped(AgentRunStatus),
     Ready {
         approvals: std::collections::BTreeMap<String, AgentToolApproval>,
-        blocked: std::collections::BTreeSet<String>,
+        blocked: std::collections::BTreeMap<String, AgentError>,
     },
 }
 
 pub(crate) struct PermissionPlan {
     pub(crate) pending: Vec<PermissionRequest>,
-    pub(crate) blocked: std::collections::BTreeSet<String>,
+    pub(crate) blocked: std::collections::BTreeMap<String, AgentError>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,15 +50,30 @@ pub(crate) async fn approval_requests(
         .collect::<std::collections::BTreeMap<_, _>>();
     let session_id = request.session_id.as_deref();
     let mut pending = Vec::new();
-    let mut blocked = std::collections::BTreeSet::new();
+    let mut blocked = std::collections::BTreeMap::new();
     for call in tool_calls {
         let descriptor = descriptors
             .get(&call.name)
             .ok_or_else(|| AgentError::not_found(format!("tool `{}` not registered", call.name)))?;
         match classify_tool_permission(descriptor, policy, permission_mode) {
             ToolPermissionGate::Allow => {}
-            ToolPermissionGate::BlockReadOnly | ToolPermissionGate::DenyPermission => {
-                blocked.insert(call.call_id.clone());
+            ToolPermissionGate::BlockReadOnly => {
+                blocked.insert(
+                    call.call_id.clone(),
+                    AgentError::new(
+                        "agent.permission.read_only",
+                        format!("tool `{}` is blocked by read-only policy", call.name),
+                    ),
+                );
+            }
+            ToolPermissionGate::DenyPermission => {
+                blocked.insert(
+                    call.call_id.clone(),
+                    AgentError::new(
+                        "agent.permission.denied",
+                        format!("tool `{}` is denied by permission policy", call.name),
+                    ),
+                );
             }
             ToolPermissionGate::RequireApproval => {
                 let session_id = session_id.ok_or_else(|| {
@@ -133,9 +148,10 @@ pub(crate) fn resolve_approvals(
     pending: &[PermissionRequest],
     decisions: &[PermissionDecision],
     permission_mode: AgentPermissionMode,
+    approval_denial_policy: ApprovalDenialPolicy,
 ) -> AgentResult<ApprovalResolution> {
     let mut approvals = std::collections::BTreeMap::new();
-    let mut blocked = std::collections::BTreeSet::new();
+    let mut blocked = std::collections::BTreeMap::new();
     for request in pending {
         let exact = decisions.iter().find(|decision| {
             decision.session_id == request.session_id
@@ -171,7 +187,13 @@ pub(crate) fn resolve_approvals(
             };
             &synthesized
         } else if permission_mode == AgentPermissionMode::ReadOnly {
-            blocked.insert(request.action_id.clone());
+            blocked.insert(
+                request.action_id.clone(),
+                AgentError::new(
+                    "agent.permission.read_only",
+                    format!("tool `{}` is blocked by read-only policy", request.tool),
+                ),
+            );
             continue;
         } else {
             // Ask mode, or Full + high-risk tool without an explicit decision.
@@ -196,7 +218,21 @@ pub(crate) fn resolve_approvals(
                     },
                 );
             }
-            PermissionDecisionKind::Cancelled | PermissionDecisionKind::Rejected => {
+            PermissionDecisionKind::Rejected => match approval_denial_policy {
+                ApprovalDenialPolicy::CancelRun => {
+                    return Ok(ApprovalResolution::Stopped(AgentRunStatus::Cancelled));
+                }
+                ApprovalDenialPolicy::ContinueWithToolError => {
+                    blocked.insert(
+                        request.action_id.clone(),
+                        AgentError::new(
+                            "agent.approval.denied",
+                            format!("tool execution denied by user for `{}`", request.tool),
+                        ),
+                    );
+                }
+            },
+            PermissionDecisionKind::Cancelled => {
                 return Ok(ApprovalResolution::Stopped(AgentRunStatus::Cancelled));
             }
             PermissionDecisionKind::TimedOut => {
@@ -287,7 +323,8 @@ mod tests {
             resolve_approvals(
                 std::slice::from_ref(&pending),
                 &[decision(PermissionDecisionKind::Rejected)],
-                AgentPermissionMode::Ask
+                AgentPermissionMode::Ask,
+                ApprovalDenialPolicy::CancelRun,
             )
             .unwrap(),
             ApprovalResolution::Stopped(AgentRunStatus::Cancelled)
@@ -296,10 +333,60 @@ mod tests {
             resolve_approvals(
                 std::slice::from_ref(&pending),
                 &[decision(PermissionDecisionKind::TimedOut)],
-                AgentPermissionMode::Ask
+                AgentPermissionMode::Ask,
+                ApprovalDenialPolicy::CancelRun,
             )
             .unwrap(),
             ApprovalResolution::Stopped(AgentRunStatus::Failed)
+        ));
+    }
+
+    #[test]
+    fn rejected_permission_with_continue_policy_returns_blocked_tool_error() {
+        let pending = PermissionRequest {
+            session_id: "session".into(),
+            turn_id: "turn".into(),
+            action_id: "write-1".into(),
+            tool: "workspace.write".into(),
+            side_effect: ToolSideEffect::WorkspaceWrite,
+            summary: "Allow write".into(),
+            version: 2,
+        };
+        let decision = |decision| PermissionDecision {
+            session_id: pending.session_id.clone(),
+            turn_id: pending.turn_id.clone(),
+            action_id: pending.action_id.clone(),
+            version: pending.version,
+            decision,
+        };
+
+        let resolved = resolve_approvals(
+            std::slice::from_ref(&pending),
+            &[decision(PermissionDecisionKind::Rejected)],
+            AgentPermissionMode::Ask,
+            ApprovalDenialPolicy::ContinueWithToolError,
+        )
+        .unwrap();
+        match resolved {
+            ApprovalResolution::Ready { approvals, blocked } => {
+                assert!(approvals.is_empty());
+                let err = blocked.get("write-1").expect("rejected call is blocked");
+                assert_eq!(err.code, "agent.approval.denied");
+                assert!(err.message.contains("tool execution denied by user"));
+            }
+            _ => panic!("expected Ready with blocked tool error"),
+        }
+
+        // Explicit cancellation still aborts the run even under ContinueWithToolError.
+        assert!(matches!(
+            resolve_approvals(
+                std::slice::from_ref(&pending),
+                &[decision(PermissionDecisionKind::Cancelled)],
+                AgentPermissionMode::Ask,
+                ApprovalDenialPolicy::ContinueWithToolError,
+            )
+            .unwrap(),
+            ApprovalResolution::Stopped(AgentRunStatus::Cancelled)
         ));
     }
 
@@ -337,6 +424,7 @@ mod tests {
             std::slice::from_ref(&workspace_write),
             &[],
             AgentPermissionMode::Full,
+            ApprovalDenialPolicy::CancelRun,
         )
         .unwrap();
         assert!(
@@ -346,8 +434,13 @@ mod tests {
 
         assert!(
             matches!(
-                resolve_approvals(std::slice::from_ref(&shell), &[], AgentPermissionMode::Full)
-                    .unwrap(),
+                resolve_approvals(
+                    std::slice::from_ref(&shell),
+                    &[],
+                    AgentPermissionMode::Full,
+                    ApprovalDenialPolicy::CancelRun,
+                )
+                .unwrap(),
                 ApprovalResolution::Waiting
             ),
             "Full must not auto-approve shell/process tools"
@@ -357,7 +450,8 @@ mod tests {
                 resolve_approvals(
                     std::slice::from_ref(&browser),
                     &[],
-                    AgentPermissionMode::Full
+                    AgentPermissionMode::Full,
+                    ApprovalDenialPolicy::CancelRun,
                 )
                 .unwrap(),
                 ApprovalResolution::Waiting

@@ -229,7 +229,8 @@ pub struct SessionTrajectoryItem {
     pub usage: Option<AgentUsage>,
 }
 
-/// Rebuilds the model-visible prefix from `ContextInjected` events for one turn.
+/// Rebuilds the model-visible message sequence from `ContextInjected` events
+/// for one turn, preserving both `Prefix` and `Trailing` placement.
 pub fn derive_model_messages(
     events: &[AgentEventEnvelope],
     turn_id: &str,
@@ -242,9 +243,10 @@ pub fn derive_model_messages(
                 turn_id: event_turn,
                 text,
                 provenance,
-            } if event_turn == turn_id && !text.trim().is_empty() => {
-                Some(ContextInjection::new(text.clone(), provenance.clone()))
-            }
+                placement,
+            } if event_turn == turn_id && !text.trim().is_empty() => Some(
+                ContextInjection::new(text.clone(), provenance.clone()).with_placement(*placement),
+            ),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -306,6 +308,7 @@ pub fn project_session_trajectory(
                     turn_id,
                     text,
                     provenance,
+                    ..
                 } => (
                     provenance.source_kind.clone(),
                     Some(provenance.clone()),
@@ -523,6 +526,7 @@ mod tests {
                         "persona",
                         "1",
                     ),
+                    placement: crate::ContextInjectionPlacement::Prefix,
                 },
             ),
             envelope(
@@ -536,6 +540,7 @@ mod tests {
                         "group",
                         "1",
                     ),
+                    placement: crate::ContextInjectionPlacement::Prefix,
                 },
             ),
             envelope(
@@ -669,5 +674,54 @@ mod tests {
             Some(AgentUsage::with_cache(100, 40, 80, 20))
         );
         assert_eq!(trajectory.groups[5].source_kind, "error");
+    }
+
+    #[test]
+    fn derive_model_messages_round_trips_prefix_and_trailing_placements() {
+        let transcript = vec![
+            AgentMessage::user("turn 1"),
+            AgentMessage::assistant("reply 1"),
+            AgentMessage::user("turn 2"),
+        ];
+        // Also verify legacy JSON without `placement` defaults to Prefix.
+        let legacy_event: AgentEvent = serde_json::from_value(serde_json::json!({
+            "type": "context_injected",
+            "turn_id": "turn-2",
+            "text": "cached system instructions",
+            "provenance": {
+                "provider_id": "prompt",
+                "source_kind": "prompt",
+                "source_id": "sys",
+                "source_version": "1"
+            }
+        }))
+        .unwrap();
+        let events = vec![
+            envelope(1, legacy_event),
+            envelope(
+                2,
+                AgentEvent::ContextInjected {
+                    turn_id: "turn-2".into(),
+                    text: "volatile workspace snapshot".into(),
+                    provenance: ContextProvenance::new(
+                        "provider.status",
+                        crate::CONTEXT_SOURCE_PROVIDER,
+                        "status",
+                        "2",
+                    ),
+                    placement: crate::ContextInjectionPlacement::Trailing,
+                },
+            ),
+        ];
+
+        let derived = derive_model_messages(&events, "turn-2", &transcript);
+        assert_eq!(derived.len(), 5);
+        assert_eq!(derived[0].content, "cached system instructions");
+        assert!(!crate::is_trailing_context_message(&derived[0]));
+        assert_eq!(derived[1].content, "turn 1");
+        assert_eq!(derived[2].content, "reply 1");
+        assert_eq!(derived[3].content, "volatile workspace snapshot");
+        assert!(crate::is_trailing_context_message(&derived[3]));
+        assert_eq!(derived[4].content, "turn 2");
     }
 }

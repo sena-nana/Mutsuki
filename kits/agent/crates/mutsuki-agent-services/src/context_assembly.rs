@@ -242,6 +242,7 @@ impl ContextBuilder {
                 source_version: request.messages.len().to_string(),
             },
             required: true,
+            placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
         };
         let budget = ContextBudget {
             max_tokens: Some(transcript.summary_token_budget),

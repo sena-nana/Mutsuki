@@ -369,11 +369,25 @@ async fn collect_providers(
         .clone()
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| AgentError::invalid_input("context provider collect requires a turn id"))?;
+    let turn_query = request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == AgentRole::User)
+        .map(|message| message.content.clone())
+        .filter(|content| !content.trim().is_empty())
+        .or_else(|| {
+            request
+                .memory_query
+                .clone()
+                .filter(|query| !query.trim().is_empty())
+        });
     let batch = ContextProviderBatchPlan::build(ContextProviderBatchRequest {
         session_id,
         turn_id,
         session_version: request.session_version.unwrap_or(SessionVersion(0)),
         providers: request.providers.clone(),
+        query: turn_query,
     })?;
     let mut completions = Vec::with_capacity(request.providers.len());
     for provider in &request.providers {
@@ -386,6 +400,10 @@ async fn collect_providers(
                     turn_id: batch.request.turn_id.clone(),
                     provider_id: provider.provider_id.clone(),
                     input: provider.input.clone(),
+                    query: provider
+                        .query
+                        .clone()
+                        .or_else(|| batch.request.query.clone()),
                 },
             )
             .await;

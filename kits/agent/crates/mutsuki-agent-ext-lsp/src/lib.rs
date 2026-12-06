@@ -1161,6 +1161,7 @@ impl ContextProvider for SharedLspService {
             details: Some(details),
             priority: 0,
             required: false,
+            placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
         })
     }
 }
@@ -1340,6 +1341,7 @@ mod tests {
                 turn_id: "turn".into(),
                 provider_id: CONTEXT_PROVIDER_ID.into(),
                 input: json!({"workspace": "workspace"}),
+                query: None,
             })
             .unwrap();
         assert!(context.details.is_some());

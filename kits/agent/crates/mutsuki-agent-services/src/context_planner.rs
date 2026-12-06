@@ -133,6 +133,7 @@ mod tests {
                 source_version: "1".into(),
             },
             required: false,
+            placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
         }
     }
 

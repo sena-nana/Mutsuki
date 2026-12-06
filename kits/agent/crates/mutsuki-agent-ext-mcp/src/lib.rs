@@ -1402,6 +1402,7 @@ impl SharedMcpService {
                 source_version: session.live_catalog.generation.to_string(),
             },
             required: false,
+            placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
         };
         Ok(McpResourceReadResult {
             uri: uri.into(),
@@ -1779,6 +1780,7 @@ impl ContextProvider for SharedMcpService {
             estimated_bytes: 128,
             priority: 0,
             required: false,
+            placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
         })
     }
 }
