@@ -41,7 +41,8 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS_STANDARD: u64 = 8_192;
 const DEFAULT_MAX_TOKENS_EXTENDED: u64 = 16_384;
 const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 250;
-const MAX_RETRY_DELAY_MS: u64 = 10_000;
+const MAX_RETRY_DELAY_MS: u64 = 60_000;
+const MAX_ERROR_BODY_CHARS: usize = 2048;
 
 #[derive(Clone)]
 pub struct AnthropicMessagesAdapter {
@@ -140,7 +141,7 @@ impl AnthropicMessagesAdapter {
                     res
                 } else {
                     if attempt < retries {
-                        let delay = compute_retry_delay(attempt, retry_base_delay_ms, None);
+                        let delay = compute_retry_delay_with_jitter(attempt, retry_base_delay_ms, None);
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }
@@ -163,20 +164,17 @@ impl AnthropicMessagesAdapter {
                     if retryable_status(response.status().as_u16()) && attempt < retries =>
                 {
                     let retry_after_ms = parse_retry_after_ms(response.headers());
-                    let delay = compute_retry_delay(attempt, retry_base_delay_ms, retry_after_ms);
+                    let delay = compute_retry_delay_with_jitter(attempt, retry_base_delay_ms, retry_after_ms);
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
                     continue;
                 }
                 Ok(response) => {
-                    let retry_after_ms = parse_retry_after_ms(response.headers());
-                    let mut err = status_error(response.status().as_u16());
-                    err.retry_after_ms = retry_after_ms;
-                    return Err(err);
+                    return Err(http_error_from_response(response).await);
                 }
                 Err(err) if (err.is_timeout() || err.is_connect()) && attempt < retries => {
-                    let delay = compute_retry_delay(attempt, retry_base_delay_ms, None);
+                    let delay = compute_retry_delay_with_jitter(attempt, retry_base_delay_ms, None);
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
@@ -396,6 +394,7 @@ pub fn provider_descriptor(
             context_window: 200_000,
             streaming: true,
             tools: true,
+            images: true,
             structured_output: false,
             reasoning: true,
             ..ModelCapability::default()
@@ -477,13 +476,32 @@ fn messages_payload_with_stream(
             }
             AgentRole::Assistant => {
                 let tool_calls = assistant_tool_calls(message)?;
-                if tool_calls.is_empty() {
+                let thinking_text = message
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let thinking_sig = message
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("reasoning_signature"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                if tool_calls.is_empty() && !(thinking_text.is_some() && thinking_sig.is_some()) {
                     messages.push(json!({
                         "role": "assistant",
                         "content": message.content,
                     }));
                 } else {
                     let mut content = Vec::new();
+                    if let (Some(thinking), Some(signature)) = (thinking_text, thinking_sig) {
+                        content.push(json!({
+                            "type": "thinking",
+                            "thinking": thinking,
+                            "signature": signature,
+                        }));
+                    }
                     if !message.content.is_empty() {
                         content.push(json!({"type": "text", "text": &message.content}));
                     }
@@ -552,10 +570,51 @@ fn messages_payload_with_stream(
             "tool_use `{unresolved}` is missing its tool_result"
         )));
     }
-    let max_tokens = value
+    let mut max_tokens = value
         .request
         .max_output_tokens
         .unwrap_or_else(|| default_max_tokens(&value.request.model));
+    let cache_policy = value.request.cache_policy.as_ref().filter(|p| p.enabled);
+    if cache_policy.is_some_and(|p| p.anthropic_ephemeral_breakpoints) {
+        apply_rolling_message_cache_breakpoint(&mut messages);
+    }
+    let explicit_budget = value
+        .request
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.get("thinking_budget_tokens"))
+        .and_then(Value::as_u64)
+        .filter(|&b| b > 0);
+    let mut thinking_enabled = false;
+    let mut thinking_payload: Option<Value> = None;
+    let mut output_config_payload: Option<Value> = None;
+    if let Some(budget) = explicit_budget {
+        let budget = budget.max(1024);
+        if max_tokens <= budget {
+            max_tokens = budget.saturating_add(4096);
+        }
+        thinking_payload = Some(json!({
+            "type": "enabled",
+            "budget_tokens": budget,
+        }));
+        thinking_enabled = true;
+    } else if let Some(reasoning) = value.reasoning.as_ref() {
+        let effort = anthropic_reasoning_effort(reasoning)?;
+        if supports_adaptive_thinking(&value.request.model) {
+            thinking_payload = Some(json!({"type": "adaptive"}));
+            output_config_payload = Some(json!({"effort": effort}));
+        } else {
+            let budget = effort_to_budget_tokens(effort);
+            if max_tokens <= budget {
+                max_tokens = budget.saturating_add(4096);
+            }
+            thinking_payload = Some(json!({
+                "type": "enabled",
+                "budget_tokens": budget,
+            }));
+        }
+        thinking_enabled = true;
+    }
     let mut payload = json!({
         "model": value.request.model,
         "max_tokens": max_tokens,
@@ -564,7 +623,17 @@ fn messages_payload_with_stream(
     if stream {
         payload["stream"] = Value::Bool(true);
     }
-    let cache_policy = value.request.cache_policy.as_ref().filter(|p| p.enabled);
+    if !thinking_enabled
+        && let Some(temperature) = value.request.temperature
+    {
+        payload["temperature"] = json!(temperature);
+    }
+    if let Some(thinking) = thinking_payload {
+        payload["thinking"] = thinking;
+    }
+    if let Some(output_config) = output_config_payload {
+        payload["output_config"] = output_config;
+    }
     let system_messages: Vec<&str> = value
         .request
         .messages
@@ -601,11 +670,6 @@ fn messages_payload_with_stream(
         } else {
             payload["system"] = Value::String(system_messages.join("\n\n"));
         }
-    }
-    if let Some(reasoning) = value.reasoning.as_ref() {
-        let effort = anthropic_reasoning_effort(reasoning)?;
-        payload["thinking"] = json!({"type": "adaptive"});
-        payload["output_config"] = json!({"effort": effort});
     }
     if !value.tools.is_empty() {
         let mut tools = value.tools;
@@ -706,6 +770,7 @@ fn parse_messages_response(body: Value) -> Result<AgentModelGenerateResult, Prot
         })?;
     let mut text = String::new();
     let mut reasoning = String::new();
+    let mut reasoning_signature = String::new();
     let mut tool_calls = Vec::new();
     let mut tool_call_ids = BTreeSet::new();
     for block in content {
@@ -718,6 +783,11 @@ fn parse_messages_response(body: Value) -> Result<AgentModelGenerateResult, Prot
             Some("thinking") => {
                 if let Some(chunk) = block.get("thinking").and_then(Value::as_str) {
                     reasoning.push_str(chunk);
+                }
+                if let Some(sig) = block.get("signature").and_then(Value::as_str)
+                    && !sig.is_empty()
+                {
+                    reasoning_signature = sig.to_owned();
                 }
             }
             Some("tool_use") => {
@@ -807,8 +877,12 @@ fn parse_messages_response(body: Value) -> Result<AgentModelGenerateResult, Prot
         .pointer("/usage/cache_creation_input_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let mut message = AgentMessage::assistant(text);
+    if !reasoning_signature.is_empty() {
+        message.metadata = Some(json!({"reasoning_signature": reasoning_signature}));
+    }
     Ok(AgentModelGenerateResult {
-        message: AgentMessage::assistant(text),
+        message,
         reasoning: (!reasoning.is_empty()).then_some(reasoning),
         stop_reason,
         tool_calls,
@@ -841,6 +915,7 @@ struct AnthropicSseAccumulator {
     sequence: u64,
     text: String,
     thinking: String,
+    thinking_signature: String,
     blocks: BTreeMap<usize, AnthropicBlockState>,
     tool_calls: Vec<AgentToolCall>,
     tool_call_ids: BTreeSet<String>,
@@ -902,7 +977,14 @@ impl AnthropicSseAccumulator {
                 let block = value.get("content_block").unwrap_or(&Value::Null);
                 let state = match block.get("type").and_then(Value::as_str) {
                     Some("text") => AnthropicBlockState::Text,
-                    Some("thinking") => AnthropicBlockState::Thinking,
+                    Some("thinking") => {
+                        if let Some(sig) = block.get("signature").and_then(Value::as_str)
+                            && !sig.is_empty()
+                        {
+                            self.thinking_signature.push_str(sig);
+                        }
+                        AnthropicBlockState::Thinking
+                    }
                     Some("tool_use") => {
                         let id = block
                             .get("id")
@@ -954,6 +1036,13 @@ impl AnthropicSseAccumulator {
                                 sequence: seq,
                                 text: chunk.to_owned(),
                             });
+                        }
+                    }
+                    Some("signature_delta") => {
+                        if let Some(sig) = delta.get("signature").and_then(Value::as_str)
+                            && !sig.is_empty()
+                        {
+                            self.thinking_signature.push_str(sig);
                         }
                     }
                     Some("input_json_delta") => {
@@ -1095,8 +1184,13 @@ impl AnthropicSseAccumulator {
             value: usage.clone(),
         });
         let tool_calls = std::mem::take(&mut self.tool_calls);
+        let mut message = AgentMessage::assistant(text);
+        let sig = std::mem::take(&mut self.thinking_signature);
+        if !sig.is_empty() {
+            message.metadata = Some(json!({"reasoning_signature": sig}));
+        }
         let result = AgentModelGenerateResult {
-            message: AgentMessage::assistant(text),
+            message,
             reasoning: reasoning.clone(),
             stop_reason: stop_reason.clone(),
             tool_calls: tool_calls.clone(),
@@ -1122,6 +1216,49 @@ impl AnthropicSseAccumulator {
             }),
         });
         Ok(result)
+    }
+}
+
+fn supports_adaptive_thinking(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.contains("-4-6") || lower.contains("-4.6") || lower.contains("claude-4-6")
+}
+
+fn effort_to_budget_tokens(effort: &str) -> u64 {
+    match effort {
+        "low" => 2_048,
+        "medium" => 8_192,
+        "high" => 16_384,
+        "max" => 32_768,
+        _ => 8_192,
+    }
+}
+
+fn apply_rolling_message_cache_breakpoint(messages: &mut [Value]) {
+    let Some(last_msg) = messages.last_mut() else {
+        return;
+    };
+    let Some(obj) = last_msg.as_object_mut() else {
+        return;
+    };
+    match obj.get_mut("content") {
+        Some(Value::Array(blocks)) => {
+            if let Some(last_block) = blocks.last_mut().and_then(Value::as_object_mut) {
+                last_block.insert("cache_control".into(), json!({"type": "ephemeral"}));
+            }
+        }
+        Some(Value::String(text)) if !text.is_empty() => {
+            let owned = text.clone();
+            obj.insert(
+                "content".into(),
+                json!([{
+                    "type": "text",
+                    "text": owned,
+                    "cache_control": {"type": "ephemeral"},
+                }]),
+            );
+        }
+        _ => {}
     }
 }
 
@@ -1173,13 +1310,71 @@ fn retryable_status(status: u16) -> bool {
 }
 
 fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    if let Some(ms_raw) = headers
+        .get("retry-after-ms")
+        .and_then(|val| val.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(ms) = ms_raw.parse::<u64>()
+    {
+        return Some(ms.min(MAX_RETRY_DELAY_MS));
+    }
     let raw = headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
         .ok()?
         .trim();
-    let seconds = raw.parse::<u64>().ok()?;
-    Some(seconds.saturating_mul(1_000).min(MAX_RETRY_DELAY_MS))
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(seconds.saturating_mul(1_000).min(MAX_RETRY_DELAY_MS));
+    }
+    parse_http_date_delta_ms(raw).map(|ms| ms.min(MAX_RETRY_DELAY_MS))
+}
+
+fn parse_http_date_delta_ms(raw: &str) -> Option<u64> {
+    let after_comma = raw.split_once(',').map_or(raw, |(_, rest)| rest).trim();
+    let mut parts = after_comma.split_whitespace();
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    let mut hms = time.split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let minute: i64 = hms.next()?.parse().ok()?;
+    let second: i64 = hms.next()?.parse().ok()?;
+    if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    let target_unix_secs = u64::try_from(secs).ok()?;
+    let now_unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(
+        target_unix_secs
+            .saturating_sub(now_unix_secs)
+            .saturating_mul(1_000),
+    )
 }
 
 fn compute_retry_delay(attempt: u64, base_delay_ms: u64, retry_after_ms: Option<u64>) -> Duration {
@@ -1195,6 +1390,84 @@ fn compute_retry_delay(attempt: u64, base_delay_ms: u64, retry_after_ms: Option<
         .saturating_mul(multiplier)
         .min(MAX_RETRY_DELAY_MS);
     Duration::from_millis(delay_ms)
+}
+
+fn compute_retry_delay_with_jitter(
+    attempt: u64,
+    base_delay_ms: u64,
+    retry_after_ms: Option<u64>,
+) -> Duration {
+    let base = compute_retry_delay(attempt, base_delay_ms, retry_after_ms);
+    if retry_after_ms.is_some() || base.is_zero() {
+        return base;
+    }
+    let ceiling_ms = u64::try_from(base.as_millis()).unwrap_or(MAX_RETRY_DELAY_MS);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0_u64, |d| u64::from(d.subsec_nanos()));
+    let half = ceiling_ms / 2;
+    let jitter_span = (ceiling_ms - half).max(1);
+    let jittered = half.saturating_add(nanos.wrapping_add(attempt) % jitter_span);
+    Duration::from_millis(jittered.min(MAX_RETRY_DELAY_MS))
+}
+
+async fn http_error_from_response(response: reqwest::Response) -> ProtocolError {
+    let status = response.status().as_u16();
+    let retry_after_ms = parse_retry_after_ms(response.headers());
+    let body_text = response.text().await.unwrap_or_default();
+    let mut err = status_error_with_body(status, &body_text);
+    err.retry_after_ms = retry_after_ms;
+    err
+}
+
+fn summarize_error_body(raw_body: &str) -> Option<String> {
+    let trimmed = raw_body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
+        let code = json
+            .pointer("/error/type")
+            .or_else(|| json.pointer("/error/code"))
+            .or_else(|| json.get("code"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let msg = json
+            .pointer("/error/message")
+            .or_else(|| json.get("message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let formatted = match (code, msg) {
+            (Some(c), Some(m)) => format!("{c}: {m}"),
+            (None, Some(m)) => m.to_owned(),
+            (Some(c), None) => c.to_owned(),
+            (None, None) => trimmed.to_owned(),
+        };
+        return Some(truncate_utf8(&formatted, MAX_ERROR_BODY_CHARS));
+    }
+    Some(truncate_utf8(trimmed, MAX_ERROR_BODY_CHARS))
+}
+
+fn truncate_utf8(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn status_error_with_body(status: u16, body: &str) -> ProtocolError {
+    let mut err = status_error(status);
+    if let Some(detail) = summarize_error_body(body) {
+        err.message = format!("{}: {detail}", err.message);
+    }
+    err
 }
 
 fn error(code: &str, class: ProtocolErrorClass, message: &str) -> ProtocolError {
@@ -1450,18 +1723,30 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_uses_adaptive_thinking_and_output_effort() {
+    fn reasoning_selects_budget_or_adaptive_thinking_by_model() {
         let mut request = model_request(vec![AgentMessage::user("think carefully")]);
         request.reasoning = Some(json!("high"));
         let payload = messages_payload(request).unwrap();
-        assert_eq!(payload["thinking"], json!({"type": "adaptive"}));
-        assert_eq!(payload["output_config"], json!({"effort": "high"}));
-
-        let mut xhigh = model_request(vec![AgentMessage::user("think harder")]);
-        xhigh.reasoning = Some(json!("xhigh"));
         assert_eq!(
-            messages_payload(xhigh).unwrap()["output_config"]["effort"],
-            "max"
+            payload["thinking"],
+            json!({"type": "enabled", "budget_tokens": 16_384})
+        );
+        assert!(payload["max_tokens"].as_u64().unwrap() > 16_384);
+
+        let mut adaptive = model_request(vec![AgentMessage::user("think carefully")]);
+        adaptive.request.model = "claude-sonnet-4-6".into();
+        adaptive.reasoning = Some(json!("xhigh"));
+        let adaptive_payload = messages_payload(adaptive).unwrap();
+        assert_eq!(adaptive_payload["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(adaptive_payload["output_config"]["effort"], "max");
+
+        let mut explicit = model_request(vec![AgentMessage::user("think budget")]);
+        explicit.request.model = "claude-sonnet-4-6".into();
+        explicit.request.metadata = Some(json!({"thinking_budget_tokens": 4096}));
+        let explicit_payload = messages_payload(explicit).unwrap();
+        assert_eq!(
+            explicit_payload["thinking"],
+            json!({"type": "enabled", "budget_tokens": 4096})
         );
     }
 
@@ -2416,5 +2701,54 @@ mod tests {
         assert_eq!(err.class, ProtocolErrorClass::RateLimited);
         assert_eq!(err.retry_after_ms, Some(4_000));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn rolling_cache_breakpoint_thinking_signature_roundtrip_and_error_body() {
+        let err = status_error_with_body(
+            400,
+            r#"{"error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#,
+        );
+        assert!(err.message.contains("prompt is too long"));
+
+        let mut assistant = AgentMessage::assistant("let me check");
+        assistant.metadata = Some(json!({
+            "reasoning_content": "deep thought",
+            "reasoning_signature": "sig-abc",
+            "tool_calls": [AgentToolCall {
+                call_id: "toolu_1".into(),
+                name: "read".into(),
+                input: json!({}),
+            }]
+        }));
+        let tool_res = AgentMessage {
+            role: AgentRole::Tool,
+            content: "file content".into(),
+            name: Some("read".into()),
+            metadata: Some(
+                serde_json::to_value(AgentToolResultMetadata {
+                    call_id: "toolu_1".into(),
+                    output_ref: None,
+                    is_error: false,
+                    error: None,
+                })
+                .unwrap(),
+            ),
+            parts: Vec::new(),
+        };
+        let mut req = model_request(vec![AgentMessage::user("hi"), assistant, tool_res]);
+        req.request.cache_policy = Some(mutsuki_agent_contracts::ContextCachePolicy {
+            enabled: true,
+            deterministic_tool_order: true,
+            anthropic_ephemeral_breakpoints: true,
+            cache_key_prefix: None,
+        });
+        let payload = messages_payload(req).unwrap();
+        assert_eq!(payload["messages"][1]["content"][0]["type"], "thinking");
+        assert_eq!(payload["messages"][1]["content"][0]["signature"], "sig-abc");
+        assert_eq!(
+            payload["messages"][2]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
     }
 }

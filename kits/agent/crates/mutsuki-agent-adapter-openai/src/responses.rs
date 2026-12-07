@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 
 use crate::{
     DEFAULT_RETRY_BASE_DELAY_MS, compute_retry_delay, error, format_document_text_block,
-    install_crypto_provider, parse_retry_after_ms, retryable_status, status_error, transport_error,
+    http_error_from_response, install_crypto_provider, parse_retry_after_ms, retryable_status,
+    transport_error,
 };
 
 pub const ADAPTER_ID: &str = "openai-responses";
@@ -152,10 +153,7 @@ impl OpenAiResponsesAdapter {
                     continue;
                 }
                 Ok(response) => {
-                    let retry_after_ms = parse_retry_after_ms(response.headers());
-                    let mut err = status_error(response.status());
-                    err.retry_after_ms = retry_after_ms;
-                    return Err(err);
+                    return Err(http_error_from_response(response).await);
                 }
                 Err(err) if (err.is_timeout() || err.is_connect()) && attempt < retries => {
                     let delay = compute_retry_delay(attempt, retry_base_delay_ms, None);

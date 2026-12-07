@@ -52,7 +52,8 @@ pub const PROTOCOL: &str = "openai.chat-completions";
 pub const PLUGIN_ID: &str = "mutsuki.plugin.agent.adapter.openai-compatible";
 pub const RUNNER_ID: &str = "mutsuki.agent.adapter.openai-compatible.runner";
 pub(crate) const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 250;
-pub(crate) const MAX_RETRY_DELAY_MS: u64 = 10_000;
+pub(crate) const MAX_RETRY_DELAY_MS: u64 = 60_000;
+const MAX_ERROR_BODY_CHARS: usize = 2048;
 
 #[derive(Clone)]
 pub struct OpenAiCompatibleAdapter {
@@ -141,7 +142,12 @@ impl OpenAiCompatibleAdapter {
             .get("retry_base_delay_ms")
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_RETRY_BASE_DELAY_MS);
-        let payload = payload(request, stream, &provider.compatibility)?;
+        let payload = payload_for_endpoint(
+            request,
+            stream,
+            &provider.compatibility,
+            endpoint.host_str(),
+        )?;
         for attempt in 0..=retries {
             let mut builder = self.client.post(endpoint.clone()).json(&payload);
             if let Some(secret) = token.as_deref() {
@@ -160,7 +166,7 @@ impl OpenAiCompatibleAdapter {
                     res
                 } else {
                     if attempt < retries {
-                        let delay = compute_retry_delay(attempt, retry_base_delay_ms, None);
+                        let delay = compute_retry_delay_with_jitter(attempt, retry_base_delay_ms, None);
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }
@@ -181,20 +187,17 @@ impl OpenAiCompatibleAdapter {
                 }
                 Ok(response) if retryable_status(response.status()) && attempt < retries => {
                     let retry_after_ms = parse_retry_after_ms(response.headers());
-                    let delay = compute_retry_delay(attempt, retry_base_delay_ms, retry_after_ms);
+                    let delay = compute_retry_delay_with_jitter(attempt, retry_base_delay_ms, retry_after_ms);
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
                     continue;
                 }
                 Ok(response) => {
-                    let retry_after_ms = parse_retry_after_ms(response.headers());
-                    let mut err = status_error(response.status());
-                    err.retry_after_ms = retry_after_ms;
-                    return Err(err);
+                    return Err(http_error_from_response(response).await);
                 }
                 Err(err) if (err.is_timeout() || err.is_connect()) && attempt < retries => {
-                    let delay = compute_retry_delay(attempt, retry_base_delay_ms, None);
+                    let delay = compute_retry_delay_with_jitter(attempt, retry_base_delay_ms, None);
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
@@ -590,10 +593,36 @@ fn endpoint(provider: &ProviderInstanceDescriptor) -> Result<Url, ProtocolError>
     Ok(endpoint)
 }
 
+#[cfg(test)]
 fn payload(
     value: ModelGenerateRequest,
     stream: bool,
     compatibility: &BTreeMap<String, Value>,
+) -> Result<Value, ProtocolError> {
+    payload_for_endpoint(value, stream, compatibility, None)
+}
+
+fn supports_prompt_cache_key_for_endpoint(
+    compatibility: &BTreeMap<String, Value>,
+    endpoint_host: Option<&str>,
+) -> bool {
+    if let Some(explicit) = compatibility
+        .get("supports_prompt_cache_key")
+        .and_then(Value::as_bool)
+    {
+        return explicit;
+    }
+    match endpoint_host.map(|h| h.to_ascii_lowercase()) {
+        None => true,
+        Some(host) => host == "api.openai.com" || host.ends_with(".openai.azure.com"),
+    }
+}
+
+fn payload_for_endpoint(
+    value: ModelGenerateRequest,
+    stream: bool,
+    compatibility: &BTreeMap<String, Value>,
+    endpoint_host: Option<&str>,
 ) -> Result<Value, ProtocolError> {
     let cache_policy = value.request.cache_policy.as_ref().filter(|p| p.enabled);
     let messages = value
@@ -621,10 +650,11 @@ fn payload(
     if let Some(max_tokens) = value.request.max_output_tokens {
         payload.insert("max_completion_tokens".into(), json!(max_tokens));
     }
-    if let Some(prefix) = cache_policy
-        .and_then(|p| p.cache_key_prefix.as_deref())
-        .map(str::trim)
-        .filter(|prefix| !prefix.is_empty())
+    if supports_prompt_cache_key_for_endpoint(compatibility, endpoint_host)
+        && let Some(prefix) = cache_policy
+            .and_then(|p| p.cache_key_prefix.as_deref())
+            .map(str::trim)
+            .filter(|prefix| !prefix.is_empty())
     {
         let cache_key = match value
             .request
@@ -665,7 +695,12 @@ fn payload(
     if let Some(response_format) = value.structured_output {
         payload.insert("response_format".into(), response_format);
     }
-    if let Some(reasoning) = value.reasoning {
+    if compatibility
+        .get("supports_reasoning_effort")
+        .and_then(Value::as_bool)
+        != Some(false)
+        && let Some(reasoning) = value.reasoning
+    {
         payload.insert("reasoning_effort".into(), reasoning);
     }
     Ok(Value::Object(payload))
@@ -786,28 +821,42 @@ fn message_payload(message: &AgentMessage) -> Result<Value, ProtocolError> {
     if let Some(name) = &message.name {
         value["name"] = Value::String(name.clone());
     }
-    if message.role == AgentRole::Assistant
-        && let Some(tool_calls) = message
+    if message.role == AgentRole::Assistant {
+        if let Some(reasoning) = message
+            .metadata
+            .as_ref()
+            .and_then(|metadata| {
+                metadata
+                    .get("reasoning_content")
+                    .or_else(|| metadata.get("reasoning"))
+            })
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            value["reasoning_content"] = Value::String(reasoning.to_owned());
+        }
+        if let Some(tool_calls) = message
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.get("tool_calls"))
             .and_then(|calls| serde_json::from_value::<Vec<AgentToolCall>>(calls.clone()).ok())
-    {
-        value["tool_calls"] = Value::Array(
-            tool_calls
-                .into_iter()
-                .map(|call| {
-                    json!({
-                        "id": call.call_id,
-                        "type": "function",
-                        "function": {
-                            "name": call.name,
-                            "arguments": call.input.to_string(),
-                        }
+        {
+            value["tool_calls"] = Value::Array(
+                tool_calls
+                    .into_iter()
+                    .map(|call| {
+                        json!({
+                            "id": call.call_id,
+                            "type": "function",
+                            "function": {
+                                "name": call.name,
+                                "arguments": call.input.to_string(),
+                            }
+                        })
                     })
-                })
-                .collect(),
-        );
+                    .collect(),
+            );
+        }
     }
     if message.role == AgentRole::Tool
         && let Some(call_id) = message
@@ -1176,13 +1225,77 @@ pub(crate) fn retryable_status(status: StatusCode) -> bool {
 }
 
 pub(crate) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    if let Some(ms_raw) = headers
+        .get("retry-after-ms")
+        .and_then(|val| val.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(ms) = ms_raw.parse::<u64>()
+    {
+        return Some(ms.min(MAX_RETRY_DELAY_MS));
+    }
     let raw = headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
         .ok()?
         .trim();
-    let seconds = raw.parse::<u64>().ok()?;
-    Some(seconds.saturating_mul(1_000).min(MAX_RETRY_DELAY_MS))
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(seconds.saturating_mul(1_000).min(MAX_RETRY_DELAY_MS));
+    }
+    parse_http_date_delta_ms(raw).map(|ms| ms.min(MAX_RETRY_DELAY_MS))
+}
+
+fn parse_http_date_delta_ms(raw: &str) -> Option<u64> {
+    let target_unix_secs = parse_imf_fixdate_unix_secs(raw)?;
+    let now_unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(
+        target_unix_secs
+            .saturating_sub(now_unix_secs)
+            .saturating_mul(1_000),
+    )
+}
+
+fn parse_imf_fixdate_unix_secs(raw: &str) -> Option<u64> {
+    // Format: "Wed, 21 Oct 2015 07:28:00 GMT"
+    let after_comma = raw.split_once(',').map_or(raw, |(_, rest)| rest).trim();
+    let mut parts = after_comma.split_whitespace();
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    let mut hms = time.split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let minute: i64 = hms.next()?.parse().ok()?;
+    let second: i64 = hms.next()?.parse().ok()?;
+    if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse (UTC)
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    u64::try_from(secs).ok()
 }
 
 pub(crate) fn compute_retry_delay(
@@ -1202,6 +1315,84 @@ pub(crate) fn compute_retry_delay(
         .saturating_mul(multiplier)
         .min(MAX_RETRY_DELAY_MS);
     Duration::from_millis(delay_ms)
+}
+
+pub(crate) fn compute_retry_delay_with_jitter(
+    attempt: u64,
+    base_delay_ms: u64,
+    retry_after_ms: Option<u64>,
+) -> Duration {
+    let base = compute_retry_delay(attempt, base_delay_ms, retry_after_ms);
+    if retry_after_ms.is_some() || base.is_zero() {
+        return base;
+    }
+    let ceiling_ms = u64::try_from(base.as_millis()).unwrap_or(MAX_RETRY_DELAY_MS);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0_u64, |d| u64::from(d.subsec_nanos()));
+    let half = ceiling_ms / 2;
+    let jitter_span = (ceiling_ms - half).max(1);
+    let jittered = half.saturating_add(nanos.wrapping_add(attempt) % jitter_span);
+    Duration::from_millis(jittered.min(MAX_RETRY_DELAY_MS))
+}
+
+pub(crate) async fn http_error_from_response(response: reqwest::Response) -> ProtocolError {
+    let status = response.status();
+    let retry_after_ms = parse_retry_after_ms(response.headers());
+    let body_text = response.text().await.unwrap_or_default();
+    let mut err = status_error_with_body(status, &body_text);
+    err.retry_after_ms = retry_after_ms;
+    err
+}
+
+fn summarize_error_body(raw_body: &str) -> Option<String> {
+    let trimmed = raw_body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
+        let code = json
+            .pointer("/error/code")
+            .or_else(|| json.get("code"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let msg = json
+            .pointer("/error/message")
+            .or_else(|| json.get("message"))
+            .or_else(|| json.get("detail"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let formatted = match (code, msg) {
+            (Some(c), Some(m)) => format!("{c}: {m}"),
+            (None, Some(m)) => m.to_owned(),
+            (Some(c), None) => c.to_owned(),
+            (None, None) => trimmed.to_owned(),
+        };
+        return Some(truncate_utf8(&formatted, MAX_ERROR_BODY_CHARS));
+    }
+    Some(truncate_utf8(trimmed, MAX_ERROR_BODY_CHARS))
+}
+
+fn truncate_utf8(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(crate) fn status_error_with_body(status: StatusCode, body: &str) -> ProtocolError {
+    let mut err = status_error(status);
+    if let Some(detail) = summarize_error_body(body) {
+        err.message = format!("{}: {detail}", err.message);
+    }
+    err
 }
 
 pub(crate) fn status_error(status: StatusCode) -> ProtocolError {
@@ -2137,5 +2328,58 @@ mod tests {
         assert_eq!(err.class, ProtocolErrorClass::RateLimited);
         assert_eq!(err.retry_after_ms, Some(5_000));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn http_error_body_and_deepseek_reasoning_and_cache_key_gating_work() {
+        let err = status_error_with_body(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}"#,
+        );
+        assert!(err.message.contains("context_length_exceeded"));
+        assert!(err.message.contains("maximum context length exceeded"));
+
+        let mut assistant = AgentMessage::assistant("");
+        assistant.metadata = Some(json!({
+            "reasoning_content": "step by step",
+            "tool_calls": [AgentToolCall {
+                call_id: "c1".into(),
+                name: "read".into(),
+                input: json!({}),
+            }]
+        }));
+        let msg_json = message_payload(&assistant).unwrap();
+        assert_eq!(msg_json["reasoning_content"], "step by step");
+        assert_eq!(msg_json["tool_calls"][0]["id"], "c1");
+
+        let mut req = request();
+        req.request.session_id = Some("sess-1".into());
+        req.request.cache_policy = Some(mutsuki_agent_contracts::ContextCachePolicy {
+            enabled: true,
+            deterministic_tool_order: true,
+            anthropic_ephemeral_breakpoints: false,
+            cache_key_prefix: Some("lilia".into()),
+        });
+        let deepseek_body = payload_for_endpoint(
+            req.clone(),
+            false,
+            &BTreeMap::new(),
+            Some("api.deepseek.com"),
+        )
+        .unwrap();
+        assert!(deepseek_body.get("prompt_cache_key").is_none());
+
+        let openai_body = payload_for_endpoint(
+            req,
+            false,
+            &BTreeMap::new(),
+            Some("api.openai.com"),
+        )
+        .unwrap();
+        assert_eq!(openai_body["prompt_cache_key"], "lilia:sess-1");
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after-ms", "1250".parse().unwrap());
+        assert_eq!(parse_retry_after_ms(&headers), Some(1_250));
     }
 }

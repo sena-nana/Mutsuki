@@ -68,13 +68,33 @@ pub(crate) fn build_model_generate_request(
     turn_id: &str,
     tools: Vec<AgentToolDescriptor>,
 ) -> AgentModelGenerateRequest {
+    let metadata_temperature = request
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.get("temperature"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|val| val.is_finite())
+        .map(|val| val as f32);
+    let metadata_max_output_tokens = request
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.get("max_output_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|val| *val > 0);
+    let budget_remaining = budget
+        .max_total_tokens
+        .map(|limit| limit.saturating_sub(usage.total_tokens));
+    let max_output_tokens = match (metadata_max_output_tokens, budget_remaining) {
+        (Some(explicit), Some(remaining)) => Some(explicit.min(remaining.max(1))),
+        (Some(explicit), None) => Some(explicit),
+        (None, Some(remaining)) => Some(remaining),
+        (None, None) => None,
+    };
     AgentModelGenerateRequest {
         model: model.to_owned(),
         messages: model_messages.to_vec(),
-        temperature: None,
-        max_output_tokens: budget
-            .max_total_tokens
-            .map(|limit| limit.saturating_sub(usage.total_tokens)),
+        temperature: metadata_temperature,
+        max_output_tokens,
         provider_hint: request.provider_hint.clone(),
         metadata: request.metadata.clone(),
         result_protocol_id: None,

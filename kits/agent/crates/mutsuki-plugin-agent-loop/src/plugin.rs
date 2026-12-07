@@ -782,8 +782,24 @@ async fn execute_run(
         cost_microunits = cost_microunits.saturating_add(generated.cost_microunits);
         output_resource = generated.output_resource.clone().or(output_resource);
         let mut assistant = generated.message;
+        let mut meta = match assistant.metadata.take() {
+            Some(serde_json::Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        if let Some(reasoning) = generated.reasoning.as_deref()
+            && !reasoning.is_empty()
+        {
+            meta.entry("reasoning_content")
+                .or_insert_with(|| serde_json::Value::String(reasoning.to_owned()));
+        }
         if !generated.tool_calls.is_empty() {
-            assistant.metadata = Some(serde_json::json!({"tool_calls": generated.tool_calls}));
+            meta.insert(
+                "tool_calls".into(),
+                serde_json::json!(generated.tool_calls),
+            );
+        }
+        if !meta.is_empty() {
+            assistant.metadata = Some(serde_json::Value::Object(meta));
         }
         model_messages.push(assistant.clone());
         messages.push(assistant);

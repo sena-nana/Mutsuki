@@ -169,7 +169,13 @@ impl ModelProvider for AdapterBackedModelProvider {
 }
 
 fn protocol_agent_error(error: ProtocolError) -> AgentError {
-    AgentError::new(error.code, error.message)
+    let message = match error.retry_after_ms {
+        Some(ms) if !error.message.to_ascii_lowercase().contains("retry_after") => {
+            format!("{} (retry_after={ms}ms)", error.message)
+        }
+        _ => error.message,
+    };
+    AgentError::new(error.code, message)
 }
 
 #[derive(Clone, Debug, PartialEq)]
