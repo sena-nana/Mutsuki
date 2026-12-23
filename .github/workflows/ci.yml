@@ -35,17 +35,23 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      # As in `rust-gates`, a failing check must not switch the later ones off: a
+      # formatting slip once kept the whole test suite from running for weeks.
       - name: Check monorepo boundaries
+        if: ${{ !cancelled() }}
         run: python3 skills/governance/monorepo-maintenance/scripts/check_workspace.py
 
       - name: Check dependency graph resolves against the committed lockfile
+        if: ${{ !cancelled() }}
         run: cargo metadata --locked --format-version 1 > /dev/null
 
       - name: Check distributed zero-intrusion boundary
+        if: ${{ !cancelled() }}
         run: bash scripts/check-distributed-boundary.sh
 
       # cargo test --all-targets already type-checks lib/bin/test/bench/example.
       - name: Test locked workspace
+        if: ${{ !cancelled() }}
         run: cargo test --workspace --all-targets --locked
 
       # The suite must stay inside its TempDirs. A config that declares no
