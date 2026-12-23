@@ -279,6 +279,10 @@ pedantic = "warn"
 # New in clippy 1.99 (`style`). Its suggested `assert_ne!(v, [] as [T; 0])` rewrite
 # is less readable than `assert!(v.is_empty())`, which tests use deliberately.
 assert_is_empty = { level = "allow", priority = 1 }
+# Since clippy 1.100 this also flags `map(f).unwrap_or_default()` and suggests
+# `map_or_default`, which the declared MSRV does not have. Drop this entry once
+# `rust-version` reaches a release that does.
+map_unwrap_or = { level = "allow", priority = 1 }
 
 [profile.dev]
 debug = "line-tables-only"

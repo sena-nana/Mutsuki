@@ -1731,6 +1731,162 @@ fn scope_failure(route: &'static str, detail: &str) -> RuntimeFailure {
     host_failure(route, detail)
 }
 
+/// Atomic builder for creating, wiring, and activating a plugin scope with automatic rollback.
+pub struct PluginScopeBuilder<'a> {
+    manager: &'a PluginScopeManager,
+    parent: Option<ScopeId>,
+    plugin_id: String,
+    plugin_generation: u64,
+    lifetime: PluginLifetime,
+    dependencies: Vec<ServiceDependency>,
+    isolated_services: Vec<String>,
+    services: Vec<(Option<ScopeId>, String, HostServiceValue, bool)>,
+    effects: Vec<(EffectKind, Box<dyn ScopedEffect>)>,
+}
+
+impl PluginScopeBuilder<'_> {
+    #[must_use]
+    pub fn parent(mut self, parent: ScopeId) -> Self {
+        self.parent = Some(parent);
+        self
+    }
+
+    #[must_use]
+    pub fn depends_on(mut self, dependency: ServiceDependency) -> Self {
+        self.dependencies.push(dependency);
+        self
+    }
+
+    #[must_use]
+    pub fn isolate_service(mut self, service_id: impl Into<String>) -> Self {
+        self.isolated_services.push(service_id.into());
+        self
+    }
+
+    #[must_use]
+    pub fn provide_service<T: HostService>(
+        mut self,
+        key: ServiceKey<T>,
+        service: Arc<T>,
+        rebindable: bool,
+    ) -> Self {
+        self.services.push((
+            None,
+            key.id().to_owned(),
+            HostServiceValue::new(service),
+            rebindable,
+        ));
+        self
+    }
+
+    #[must_use]
+    pub fn publish_service<T: HostService>(
+        mut self,
+        visibility_scope: ScopeId,
+        key: ServiceKey<T>,
+        service: Arc<T>,
+        rebindable: bool,
+    ) -> Self {
+        self.services.push((
+            Some(visibility_scope),
+            key.id().to_owned(),
+            HostServiceValue::new(service),
+            rebindable,
+        ));
+        self
+    }
+
+    #[must_use]
+    pub fn effect(mut self, kind: EffectKind, effect: Box<dyn ScopedEffect>) -> Self {
+        self.effects.push((kind, effect));
+        self
+    }
+
+    /// Creates, wires, and commits the scope; rolls back the scope if any step fails.
+    pub async fn activate(self, rollback_timeout: Duration) -> RuntimeResult<ScopeId> {
+        let manager = self.manager;
+        let scope_id = manager.create_scope(
+            self.parent.as_ref(),
+            self.plugin_id,
+            self.plugin_generation,
+            self.lifetime,
+        )?;
+        match apply_created_scope(
+            manager,
+            &scope_id,
+            self.dependencies,
+            self.isolated_services,
+            self.services,
+            self.effects,
+        ) {
+            Ok(()) => Ok(scope_id),
+            Err(error) => {
+                let _ = manager
+                    .rollback_activation(&scope_id, rollback_timeout)
+                    .await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Blocking variant of [`Self::activate`] for synchronous setup paths.
+    pub fn activate_blocking(self, rollback_timeout: Duration) -> RuntimeResult<ScopeId> {
+        let manager = self.manager;
+        let scope_id = manager.create_scope(
+            self.parent.as_ref(),
+            self.plugin_id,
+            self.plugin_generation,
+            self.lifetime,
+        )?;
+        match apply_created_scope(
+            manager,
+            &scope_id,
+            self.dependencies,
+            self.isolated_services,
+            self.services,
+            self.effects,
+        ) {
+            Ok(()) => Ok(scope_id),
+            Err(error) => {
+                let _ = manager.rollback_activation_blocking(&scope_id, rollback_timeout);
+                Err(error)
+            }
+        }
+    }
+}
+
+fn apply_created_scope(
+    manager: &PluginScopeManager,
+    scope_id: &ScopeId,
+    dependencies: Vec<ServiceDependency>,
+    isolated_services: Vec<String>,
+    services: Vec<(Option<ScopeId>, String, HostServiceValue, bool)>,
+    effects: Vec<(EffectKind, Box<dyn ScopedEffect>)>,
+) -> RuntimeResult<()> {
+    for dependency in dependencies {
+        manager.declare_dependency(scope_id, dependency)?;
+    }
+    for service_id in isolated_services {
+        manager.isolate_service(scope_id, service_id)?;
+    }
+    manager.begin_activation(scope_id)?;
+    for (kind, effect) in effects {
+        manager.register_effect(scope_id, kind, effect)?;
+    }
+    for (visibility_scope, service_id, service, rebindable) in services {
+        let visibility = visibility_scope.as_ref().unwrap_or(scope_id);
+        manager.insert_service_value(
+            scope_id,
+            visibility,
+            &service_id,
+            service,
+            rebindable,
+            ScopeState::Activating,
+        )?;
+    }
+    manager.commit_activation(scope_id)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2336,160 +2492,4 @@ mod tests {
         assert_eq!(manager.snapshots().len(), 1);
         assert!(manager.snapshot(&unrelated).is_some());
     }
-}
-
-/// Atomic builder for creating, wiring, and activating a plugin scope with automatic rollback.
-pub struct PluginScopeBuilder<'a> {
-    manager: &'a PluginScopeManager,
-    parent: Option<ScopeId>,
-    plugin_id: String,
-    plugin_generation: u64,
-    lifetime: PluginLifetime,
-    dependencies: Vec<ServiceDependency>,
-    isolated_services: Vec<String>,
-    services: Vec<(Option<ScopeId>, String, HostServiceValue, bool)>,
-    effects: Vec<(EffectKind, Box<dyn ScopedEffect>)>,
-}
-
-impl<'a> PluginScopeBuilder<'a> {
-    #[must_use]
-    pub fn parent(mut self, parent: ScopeId) -> Self {
-        self.parent = Some(parent);
-        self
-    }
-
-    #[must_use]
-    pub fn depends_on(mut self, dependency: ServiceDependency) -> Self {
-        self.dependencies.push(dependency);
-        self
-    }
-
-    #[must_use]
-    pub fn isolate_service(mut self, service_id: impl Into<String>) -> Self {
-        self.isolated_services.push(service_id.into());
-        self
-    }
-
-    #[must_use]
-    pub fn provide_service<T: HostService>(
-        mut self,
-        key: ServiceKey<T>,
-        service: Arc<T>,
-        rebindable: bool,
-    ) -> Self {
-        self.services.push((
-            None,
-            key.id().to_owned(),
-            HostServiceValue::new(service),
-            rebindable,
-        ));
-        self
-    }
-
-    #[must_use]
-    pub fn publish_service<T: HostService>(
-        mut self,
-        visibility_scope: ScopeId,
-        key: ServiceKey<T>,
-        service: Arc<T>,
-        rebindable: bool,
-    ) -> Self {
-        self.services.push((
-            Some(visibility_scope),
-            key.id().to_owned(),
-            HostServiceValue::new(service),
-            rebindable,
-        ));
-        self
-    }
-
-    #[must_use]
-    pub fn effect(mut self, kind: EffectKind, effect: Box<dyn ScopedEffect>) -> Self {
-        self.effects.push((kind, effect));
-        self
-    }
-
-    /// Creates, wires, and commits the scope; rolls back the scope if any step fails.
-    pub async fn activate(self, rollback_timeout: Duration) -> RuntimeResult<ScopeId> {
-        let manager = self.manager;
-        let scope_id = manager.create_scope(
-            self.parent.as_ref(),
-            self.plugin_id,
-            self.plugin_generation,
-            self.lifetime,
-        )?;
-        match apply_created_scope(
-            manager,
-            &scope_id,
-            self.dependencies,
-            self.isolated_services,
-            self.services,
-            self.effects,
-        ) {
-            Ok(()) => Ok(scope_id),
-            Err(error) => {
-                let _ = manager
-                    .rollback_activation(&scope_id, rollback_timeout)
-                    .await;
-                Err(error)
-            }
-        }
-    }
-
-    /// Blocking variant of [`Self::activate`] for synchronous setup paths.
-    pub fn activate_blocking(self, rollback_timeout: Duration) -> RuntimeResult<ScopeId> {
-        let manager = self.manager;
-        let scope_id = manager.create_scope(
-            self.parent.as_ref(),
-            self.plugin_id,
-            self.plugin_generation,
-            self.lifetime,
-        )?;
-        match apply_created_scope(
-            manager,
-            &scope_id,
-            self.dependencies,
-            self.isolated_services,
-            self.services,
-            self.effects,
-        ) {
-            Ok(()) => Ok(scope_id),
-            Err(error) => {
-                let _ = manager.rollback_activation_blocking(&scope_id, rollback_timeout);
-                Err(error)
-            }
-        }
-    }
-}
-
-fn apply_created_scope(
-    manager: &PluginScopeManager,
-    scope_id: &ScopeId,
-    dependencies: Vec<ServiceDependency>,
-    isolated_services: Vec<String>,
-    services: Vec<(Option<ScopeId>, String, HostServiceValue, bool)>,
-    effects: Vec<(EffectKind, Box<dyn ScopedEffect>)>,
-) -> RuntimeResult<()> {
-    for dependency in dependencies {
-        manager.declare_dependency(scope_id, dependency)?;
-    }
-    for service_id in isolated_services {
-        manager.isolate_service(scope_id, service_id)?;
-    }
-    manager.begin_activation(scope_id)?;
-    for (kind, effect) in effects {
-        manager.register_effect(scope_id, kind, effect)?;
-    }
-    for (visibility_scope, service_id, service, rebindable) in services {
-        let visibility = visibility_scope.as_ref().unwrap_or(scope_id);
-        manager.insert_service_value(
-            scope_id,
-            visibility,
-            &service_id,
-            service,
-            rebindable,
-            ScopeState::Activating,
-        )?;
-    }
-    manager.commit_activation(scope_id)
 }

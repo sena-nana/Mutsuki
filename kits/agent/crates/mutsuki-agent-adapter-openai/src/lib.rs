@@ -166,7 +166,8 @@ impl OpenAiCompatibleAdapter {
                     res
                 } else {
                     if attempt < retries {
-                        let delay = compute_retry_delay_with_jitter(attempt, retry_base_delay_ms, None);
+                        let delay =
+                            compute_retry_delay_with_jitter(attempt, retry_base_delay_ms, None);
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }
@@ -187,7 +188,11 @@ impl OpenAiCompatibleAdapter {
                 }
                 Ok(response) if retryable_status(response.status()) && attempt < retries => {
                     let retry_after_ms = parse_retry_after_ms(response.headers());
-                    let delay = compute_retry_delay_with_jitter(attempt, retry_base_delay_ms, retry_after_ms);
+                    let delay = compute_retry_delay_with_jitter(
+                        attempt,
+                        retry_base_delay_ms,
+                        retry_after_ms,
+                    );
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
@@ -612,7 +617,7 @@ fn supports_prompt_cache_key_for_endpoint(
     {
         return explicit;
     }
-    match endpoint_host.map(|h| h.to_ascii_lowercase()) {
+    match endpoint_host.map(str::to_ascii_lowercase) {
         None => true,
         Some(host) => host == "api.openai.com" || host.ends_with(".openai.azure.com"),
     }
@@ -1087,13 +1092,13 @@ impl OpenAiSseAccumulator {
                         let idx = item
                             .get("index")
                             .and_then(Value::as_u64)
-                            .map(|value| value as usize)
+                            .and_then(|value| usize::try_from(value).ok())
                             .unwrap_or(fallback_idx);
                         let entry = self.tool_calls.entry(idx).or_default();
                         if let Some(id) = item.get("id").and_then(Value::as_str)
                             && !id.is_empty()
                         {
-                            entry.id = id.to_owned();
+                            id.clone_into(&mut entry.id);
                         }
                         if let Some(name) = item.pointer("/function/name").and_then(Value::as_str)
                             && !name.is_empty()
@@ -2369,13 +2374,8 @@ mod tests {
         .unwrap();
         assert!(deepseek_body.get("prompt_cache_key").is_none());
 
-        let openai_body = payload_for_endpoint(
-            req,
-            false,
-            &BTreeMap::new(),
-            Some("api.openai.com"),
-        )
-        .unwrap();
+        let openai_body =
+            payload_for_endpoint(req, false, &BTreeMap::new(), Some("api.openai.com")).unwrap();
         assert_eq!(openai_body["prompt_cache_key"], "lilia:sess-1");
 
         let mut headers = reqwest::header::HeaderMap::new();

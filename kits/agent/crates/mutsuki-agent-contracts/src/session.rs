@@ -253,6 +253,7 @@ pub fn derive_model_messages(
     apply_injections_to_messages(&injections, transcript)
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn project_session_trajectory(
     session_id: &str,
     events: &[AgentEventEnvelope],

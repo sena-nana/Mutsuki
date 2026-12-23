@@ -141,7 +141,8 @@ impl AnthropicMessagesAdapter {
                     res
                 } else {
                     if attempt < retries {
-                        let delay = compute_retry_delay_with_jitter(attempt, retry_base_delay_ms, None);
+                        let delay =
+                            compute_retry_delay_with_jitter(attempt, retry_base_delay_ms, None);
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }
@@ -164,7 +165,11 @@ impl AnthropicMessagesAdapter {
                     if retryable_status(response.status().as_u16()) && attempt < retries =>
                 {
                     let retry_after_ms = parse_retry_after_ms(response.headers());
-                    let delay = compute_retry_delay_with_jitter(attempt, retry_base_delay_ms, retry_after_ms);
+                    let delay = compute_retry_delay_with_jitter(
+                        attempt,
+                        retry_base_delay_ms,
+                        retry_after_ms,
+                    );
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
@@ -290,11 +295,11 @@ impl AnthropicMessagesAdapter {
                     current_event = Some(ev.to_owned());
                     continue;
                 }
-                if let Some(data) = trimmed.strip_prefix("data:").map(str::trim) {
-                    if accumulator.push_data(current_event.as_deref(), data, sink.as_ref())? {
-                        done = true;
-                        break;
-                    }
+                if let Some(data) = trimmed.strip_prefix("data:").map(str::trim)
+                    && accumulator.push_data(current_event.as_deref(), data, sink.as_ref())?
+                {
+                    done = true;
+                    break;
                 }
             }
         }
@@ -623,9 +628,7 @@ fn messages_payload_with_stream(
     if stream {
         payload["stream"] = Value::Bool(true);
     }
-    if !thinking_enabled
-        && let Some(temperature) = value.request.temperature
-    {
+    if !thinking_enabled && let Some(temperature) = value.request.temperature {
         payload["temperature"] = json!(temperature);
     }
     if let Some(thinking) = thinking_payload {
@@ -787,7 +790,7 @@ fn parse_messages_response(body: Value) -> Result<AgentModelGenerateResult, Prot
                 if let Some(sig) = block.get("signature").and_then(Value::as_str)
                     && !sig.is_empty()
                 {
-                    reasoning_signature = sig.to_owned();
+                    sig.clone_into(&mut reasoning_signature);
                 }
             }
             Some("tool_use") => {
@@ -955,7 +958,6 @@ impl AnthropicSseAccumulator {
             .unwrap_or_default();
 
         match event_type {
-            "ping" => {}
             "message_start" => {
                 if let Some(usage) = value.pointer("/message/usage") {
                     self.input_tokens = usage
@@ -973,7 +975,7 @@ impl AnthropicSseAccumulator {
                 }
             }
             "content_block_start" => {
-                let idx = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let idx = block_index(&value);
                 let block = value.get("content_block").unwrap_or(&Value::Null);
                 let state = match block.get("type").and_then(Value::as_str) {
                     Some("text") => AnthropicBlockState::Text,
@@ -1007,7 +1009,7 @@ impl AnthropicSseAccumulator {
                 self.blocks.insert(idx, state);
             }
             "content_block_delta" => {
-                let idx = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let idx = block_index(&value);
                 let delta = value.get("delta").unwrap_or(&Value::Null);
                 match delta.get("type").and_then(Value::as_str) {
                     Some("text_delta") => {
@@ -1063,7 +1065,7 @@ impl AnthropicSseAccumulator {
                 }
             }
             "content_block_stop" => {
-                let idx = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let idx = block_index(&value);
                 if let Some(AnthropicBlockState::ToolUse {
                     id,
                     name,
@@ -1219,6 +1221,14 @@ impl AnthropicSseAccumulator {
     }
 }
 
+fn block_index(event: &Value) -> usize {
+    event
+        .get("index")
+        .and_then(Value::as_u64)
+        .and_then(|index| usize::try_from(index).ok())
+        .unwrap_or(0)
+}
+
 fn supports_adaptive_thinking(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
     lower.contains("-4-6") || lower.contains("-4.6") || lower.contains("claude-4-6")
@@ -1227,9 +1237,9 @@ fn supports_adaptive_thinking(model: &str) -> bool {
 fn effort_to_budget_tokens(effort: &str) -> u64 {
     match effort {
         "low" => 2_048,
-        "medium" => 8_192,
         "high" => 16_384,
         "max" => 32_768,
+        // "medium" and anything unknown.
         _ => 8_192,
     }
 }

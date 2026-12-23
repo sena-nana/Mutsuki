@@ -58,6 +58,8 @@ pub(crate) fn cache_policy_for_profile(
         .map(|profile| profile.context.cache_policy.clone())
 }
 
+// `temperature` is an `f32` in the contract; metadata carries JSON numbers.
+#[allow(clippy::cast_possible_truncation)]
 pub(crate) fn build_model_generate_request(
     model: &str,
     model_messages: &[AgentMessage],

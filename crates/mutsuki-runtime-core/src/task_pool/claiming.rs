@@ -99,13 +99,9 @@ fn runner_accepts_indexed_task(
     task: &Task,
     registry_generation: u64,
 ) -> bool {
-    if registry_generation != 0
-        && task.registry_generation != 0
-        && task.registry_generation != registry_generation
-    {
-        return false;
-    }
-    true
+    registry_generation == 0
+        || task.registry_generation == 0
+        || task.registry_generation == registry_generation
 }
 
 fn select_candidate_ids(

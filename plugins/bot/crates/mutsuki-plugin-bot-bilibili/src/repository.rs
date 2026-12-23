@@ -76,10 +76,7 @@ impl SqliteBilibiliRepository {
                     .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, previous))
             })
             .transpose()?;
-        if previous.is_some_and(|previous| now_ms.saturating_sub(previous) < cooldown_ms) {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(previous.is_none_or(|previous| now_ms.saturating_sub(previous) >= cooldown_ms))
     }
 
     pub(crate) fn record_cooldown(&self, key: &str, now_ms: u64) -> Result<(), rusqlite::Error> {

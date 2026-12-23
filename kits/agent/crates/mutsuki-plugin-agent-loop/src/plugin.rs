@@ -348,6 +348,7 @@ struct ModelContextRouting {
     profile: Option<AgentRuntimeProfile>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_run(
     routing: ModelContextRouting,
     ctx: &AsyncRunnerContext,
@@ -793,10 +794,7 @@ async fn execute_run(
                 .or_insert_with(|| serde_json::Value::String(reasoning.to_owned()));
         }
         if !generated.tool_calls.is_empty() {
-            meta.insert(
-                "tool_calls".into(),
-                serde_json::json!(generated.tool_calls),
-            );
+            meta.insert("tool_calls".into(), serde_json::json!(generated.tool_calls));
         }
         if !meta.is_empty() {
             assistant.metadata = Some(serde_json::Value::Object(meta));
@@ -1012,9 +1010,9 @@ fn effective_approval_denial_policy(
 ) -> ApprovalDenialPolicy {
     match request.approval_denial_policy {
         ApprovalDenialPolicy::ContinueWithToolError => ApprovalDenialPolicy::ContinueWithToolError,
-        ApprovalDenialPolicy::CancelRun => {
-            profile.map_or_default(|profile| profile.approval_denial_policy)
-        }
+        ApprovalDenialPolicy::CancelRun => profile
+            .map(|profile| profile.approval_denial_policy)
+            .unwrap_or_default(),
     }
 }
 
