@@ -109,7 +109,7 @@ url = "2.5"
 uuid = { version = "1.26", features = ["v4", "serde"] }
 windows-service = "0.8.1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
-zip = { version = "8.6", default-features = false, features = ["deflate"] }
+zip = { version = "9.0", default-features = false, features = ["deflate"] }
 mutsuki-runtime-contracts = { path = "crates/mutsuki-runtime-contracts" }
 mutsuki-runtime-execution-policy = { path = "crates/mutsuki-runtime-execution-policy" }
 mutsuki-runtime-portability = { path = "crates/mutsuki-runtime-portability" }
