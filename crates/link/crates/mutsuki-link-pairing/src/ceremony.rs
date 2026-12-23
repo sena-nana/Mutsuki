@@ -32,7 +32,9 @@ pub struct PairingOffer {
     pub pairing_id: PairingId,
     pub initiator: LongTermIdentity,
     pub protocol_version: ProtocolVersion,
-    pub challenge: [u8; 32],
+    /// Digest of the initiator's challenge, which stays secret until the
+    /// responder has answered. See [`PairingReveal`].
+    pub commitment: [u8; 32],
     pub method: PairingMethod,
     pub expires_at_unix_ms: u64,
 }
@@ -41,8 +43,18 @@ pub struct PairingOffer {
 pub struct PairingResponse {
     pub pairing_id: PairingId,
     pub responder: LongTermIdentity,
-    pub transcript_hash: [u8; 32],
-    pub short_code: String,
+    pub challenge: [u8; 32],
+}
+
+/// Opens the commitment in [`PairingOffer`].
+///
+/// Both sides are bound to their identity and challenge before either can
+/// compute the short code, so a man in the middle cannot search for values
+/// that make both screens show the same code.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PairingReveal {
+    pub pairing_id: PairingId,
+    pub challenge: [u8; 32],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,6 +93,7 @@ pub enum PairingRole {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PairingState {
     AwaitingResponse,
+    AwaitingReveal,
     AwaitingUserConfirmation,
     AwaitingPeerConfirmation,
     Paired,
@@ -107,6 +120,7 @@ pub enum PairingErrorKind {
     Cancelled,
     Rejected,
     CodeMismatch,
+    CommitmentMismatch,
     TranscriptMismatch,
     IdentityProofRejected,
     ReplayDetected,
@@ -196,7 +210,11 @@ pub struct PairingSession {
     remote: Option<LongTermIdentity>,
     pairing_id: PairingId,
     protocol_version: ProtocolVersion,
-    challenge: [u8; 32],
+    commitment: [u8; 32],
+    /// Known to the responder only after the reveal.
+    initiator_challenge: Option<[u8; 32]>,
+    /// Known to the initiator only after the response.
+    responder_challenge: Option<[u8; 32]>,
     method: PairingMethod,
     expires_at_unix_ms: u64,
     transcript_hash: Option<[u8; 32]>,
@@ -209,6 +227,8 @@ pub struct PairingSession {
 }
 
 impl PairingSession {
+    /// `challenge` must be fresh random bytes. It stays secret until
+    /// [`Self::receive_response`] returns the reveal.
     pub fn initiator(
         local: LongTermIdentity,
         pairing_id: PairingId,
@@ -221,6 +241,7 @@ impl PairingSession {
     ) -> Result<Self, PairingError> {
         validate_identity(&local)?;
         validate_new(already_trusted, expires_at_unix_ms, event_capacity)?;
+        let commitment = commitment(&pairing_id, &local, protocol_version, method, &challenge);
         Ok(Self {
             role: PairingRole::Initiator,
             state: PairingState::AwaitingResponse,
@@ -228,7 +249,9 @@ impl PairingSession {
             remote: None,
             pairing_id,
             protocol_version,
-            challenge,
+            commitment,
+            initiator_challenge: Some(challenge),
+            responder_challenge: None,
             method,
             expires_at_unix_ms,
             transcript_hash: None,
@@ -241,9 +264,12 @@ impl PairingSession {
         })
     }
 
+    /// `challenge` must be fresh random bytes chosen after the offer arrived,
+    /// never a fixed or predictable value.
     pub fn responder(
         local: LongTermIdentity,
         offer: PairingOffer,
+        challenge: [u8; 32],
         now_unix_ms: u64,
         already_trusted: bool,
         event_capacity: usize,
@@ -257,40 +283,31 @@ impl PairingSession {
                 "pairing offer expired",
             ));
         }
-        let transcript_hash = transcript_hash(
-            &offer.initiator,
-            &local,
-            offer.protocol_version,
-            &offer.challenge,
-            offer.method,
-        );
-        let short_code = short_code(&transcript_hash);
         let response = PairingResponse {
             pairing_id: offer.pairing_id,
             responder: local.clone(),
-            transcript_hash,
-            short_code: short_code.clone(),
+            challenge,
         };
-        let presentation = presentation(&offer.initiator, &short_code);
-        let mut session = Self {
+        let session = Self {
             role: PairingRole::Responder,
-            state: PairingState::AwaitingUserConfirmation,
+            state: PairingState::AwaitingReveal,
             local,
             remote: Some(offer.initiator),
             pairing_id: offer.pairing_id,
             protocol_version: offer.protocol_version,
-            challenge: offer.challenge,
+            commitment: offer.commitment,
+            initiator_challenge: None,
+            responder_challenge: Some(challenge),
             method: offer.method,
             expires_at_unix_ms: offer.expires_at_unix_ms,
-            transcript_hash: Some(transcript_hash),
-            short_code: Some(short_code),
+            transcript_hash: None,
+            short_code: None,
             local_confirmed: false,
             remote_confirmed: false,
             events: VecDeque::new(),
             event_capacity,
             dropped_events: 0,
         };
-        session.emit(PairingEvent::Present(presentation));
         Ok((session, response))
     }
 
@@ -310,17 +327,19 @@ impl PairingSession {
             pairing_id: self.pairing_id,
             initiator: self.local.clone(),
             protocol_version: self.protocol_version,
-            challenge: self.challenge,
+            commitment: self.commitment,
             method: self.method,
             expires_at_unix_ms: self.expires_at_unix_ms,
         })
     }
 
+    /// Returns the reveal that must be sent to the responder. A session accepts
+    /// one response only, so the challenge is never revealed to a second one.
     pub fn receive_response(
         &mut self,
         response: PairingResponse,
         now_unix_ms: u64,
-    ) -> Result<(), PairingError> {
+    ) -> Result<PairingReveal, PairingError> {
         self.check_time(now_unix_ms)?;
         if self.role != PairingRole::Initiator
             || self.state != PairingState::AwaitingResponse
@@ -332,25 +351,43 @@ impl PairingSession {
             ));
         }
         validate_identity(&response.responder)?;
-        let expected = transcript_hash(
-            &self.local,
-            &response.responder,
+        let challenge = self.initiator_challenge.ok_or_else(invalid_state)?;
+        self.remote = Some(response.responder);
+        self.responder_challenge = Some(response.challenge);
+        self.present()?;
+        Ok(PairingReveal {
+            pairing_id: self.pairing_id,
+            challenge,
+        })
+    }
+
+    /// Checks the initiator's challenge against its commitment. The responder
+    /// has no short code to show before this succeeds.
+    pub fn receive_reveal(
+        &mut self,
+        reveal: PairingReveal,
+        now_unix_ms: u64,
+    ) -> Result<(), PairingError> {
+        self.check_time(now_unix_ms)?;
+        if self.state != PairingState::AwaitingReveal {
+            return Err(invalid_state());
+        }
+        let remote = self.remote.as_ref().ok_or_else(invalid_state)?;
+        let expected = commitment(
+            &self.pairing_id,
+            remote,
             self.protocol_version,
-            &self.challenge,
             self.method,
+            &reveal.challenge,
         );
-        if response.transcript_hash != expected || response.short_code != short_code(&expected) {
+        if reveal.pairing_id != self.pairing_id || expected != self.commitment {
             return Err(self.fail(
-                PairingErrorKind::TranscriptMismatch,
-                "pairing transcript does not match",
+                PairingErrorKind::CommitmentMismatch,
+                "pairing challenge does not match its commitment",
             ));
         }
-        self.remote = Some(response.responder);
-        self.transcript_hash = Some(expected);
-        self.short_code = Some(response.short_code);
-        self.set_state(PairingState::AwaitingUserConfirmation);
-        self.emit(PairingEvent::Present(self.presentation()?));
-        Ok(())
+        self.initiator_challenge = Some(reveal.challenge);
+        self.present()
     }
 
     pub fn presentation(&self) -> Result<PairingPresentation, PairingError> {
@@ -482,6 +519,7 @@ impl PairingSession {
             return Err(invalid_state());
         }
         let remote = self.remote.as_ref().ok_or_else(invalid_state)?;
+        let challenge = self.initiator_challenge.ok_or_else(invalid_state)?;
         Ok(TrustRecord {
             peer_id: remote.peer_id,
             public_key: remote.public_key.clone(),
@@ -489,7 +527,7 @@ impl PairingSession {
             first_paired_at_unix_ms: now_unix_ms,
             permissions,
             key_state: KeyState::Active,
-            last_pairing_challenge_hash: Sha256::digest(self.challenge).into(),
+            last_pairing_challenge_hash: Sha256::digest(challenge).into(),
             previous_key_fingerprints: Vec::new(),
         })
     }
@@ -502,6 +540,29 @@ impl PairingSession {
         }
         events.extend(self.events.drain(..));
         events
+    }
+
+    /// Both identities and challenges are fixed: derive the short code and ask the user.
+    fn present(&mut self) -> Result<(), PairingError> {
+        let remote = self.remote.as_ref().ok_or_else(invalid_state)?;
+        let (initiator, responder) = match self.role {
+            PairingRole::Initiator => (&self.local, remote),
+            PairingRole::Responder => (remote, &self.local),
+        };
+        let transcript_hash = transcript_hash(
+            &self.pairing_id,
+            initiator,
+            responder,
+            self.protocol_version,
+            self.method,
+            &self.initiator_challenge.ok_or_else(invalid_state)?,
+            &self.responder_challenge.ok_or_else(invalid_state)?,
+        );
+        self.short_code = Some(short_code(&transcript_hash));
+        self.transcript_hash = Some(transcript_hash);
+        self.set_state(PairingState::AwaitingUserConfirmation);
+        self.emit(PairingEvent::Present(self.presentation()?));
+        Ok(())
     }
 
     fn check_time(&mut self, now_unix_ms: u64) -> Result<(), PairingError> {
@@ -581,28 +642,56 @@ fn validate_new(
     Ok(())
 }
 
+fn commitment(
+    pairing_id: &PairingId,
+    initiator: &LongTermIdentity,
+    version: ProtocolVersion,
+    method: PairingMethod,
+    challenge: &[u8; 32],
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"mutsuki-link-pairing-v2-commitment");
+    hash.update(pairing_id.0);
+    update_identity(&mut hash, initiator);
+    update_terms(&mut hash, version, method);
+    hash.update(challenge);
+    hash.finalize().into()
+}
+
 fn transcript_hash(
+    pairing_id: &PairingId,
     initiator: &LongTermIdentity,
     responder: &LongTermIdentity,
     version: ProtocolVersion,
-    challenge: &[u8; 32],
     method: PairingMethod,
+    initiator_challenge: &[u8; 32],
+    responder_challenge: &[u8; 32],
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"mutsuki-link-pairing-v1");
-    hash.update(initiator.peer_id.as_bytes());
-    update_sized(&mut hash, &initiator.public_key);
-    hash.update(responder.peer_id.as_bytes());
-    update_sized(&mut hash, &responder.public_key);
+    hash.update(b"mutsuki-link-pairing-v2-transcript");
+    hash.update(pairing_id.0);
+    update_identity(&mut hash, initiator);
+    update_identity(&mut hash, responder);
+    update_terms(&mut hash, version, method);
+    hash.update(initiator_challenge);
+    hash.update(responder_challenge);
+    hash.finalize().into()
+}
+
+fn update_identity(hash: &mut Sha256, identity: &LongTermIdentity) {
+    hash.update(identity.peer_id.as_bytes());
+    update_sized(hash, &identity.public_key);
+    update_sized(hash, identity.display_name.as_bytes());
+}
+
+fn update_terms(hash: &mut Sha256, version: ProtocolVersion, method: PairingMethod) {
     hash.update(version.major.to_be_bytes());
     hash.update(version.minor.to_be_bytes());
-    hash.update(challenge);
     hash.update([match method {
         PairingMethod::ShortCode => 1,
         PairingMethod::QrCode => 2,
         PairingMethod::BilateralConfirmation => 3,
     }]);
-    hash.finalize().into()
 }
 
 fn update_sized(hash: &mut Sha256, value: &[u8]) {

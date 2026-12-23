@@ -62,8 +62,13 @@ fn two_devices_pair_persist_trust_revoke_remove_and_rotate() {
     .unwrap();
     let offer = initiator.offer().unwrap();
     let (mut responder, response) =
-        PairingSession::responder(bob.clone(), offer, 1_000, false, 8).unwrap();
-    initiator.receive_response(response, 1_000).unwrap();
+        PairingSession::responder(bob.clone(), offer, [8; 32], 1_000, false, 8).unwrap();
+    assert_eq!(
+        responder.presentation().unwrap_err().kind,
+        PairingErrorKind::InvalidState
+    );
+    let reveal = initiator.receive_response(response, 1_000).unwrap();
+    responder.receive_reveal(reveal, 1_000).unwrap();
 
     let alice_view = initiator.presentation().unwrap();
     let bob_view = responder.presentation().unwrap();
@@ -218,13 +223,137 @@ fn duplicate_timeout_cancel_and_transcript_tampering_fail_structurally() {
     .unwrap();
     let offer = rejecting_initiator.offer().unwrap();
     let (mut rejecting_responder, _) =
-        PairingSession::responder(identity(5, "rejecting phone"), offer, 1, false, 2).unwrap();
+        PairingSession::responder(identity(5, "rejecting phone"), offer, [5; 32], 1, false, 2)
+            .unwrap();
     let termination = rejecting_responder.reject().unwrap();
     rejecting_initiator
         .receive_termination(termination)
         .unwrap();
     assert_eq!(rejecting_responder.state(), PairingState::Rejected);
     assert_eq!(rejecting_initiator.state(), PairingState::Rejected);
+}
+
+fn start(local: LongTermIdentity, challenge: [u8; 32]) -> PairingSession {
+    PairingSession::initiator(
+        local,
+        PairingId::from_bytes([6; 16]),
+        ProtocolVersion::new(1, 0),
+        challenge,
+        PairingMethod::ShortCode,
+        10_000,
+        false,
+        8,
+    )
+    .unwrap()
+}
+
+/// With one contribution known in advance, an attacker between two devices could
+/// search for a second one that makes both screens show the same six digits.
+#[test]
+fn an_attacker_cannot_change_its_contribution_after_seeing_the_other_side() {
+    let mut attacker = start(identity(9, "attacker"), [1; 32]);
+    let offer = attacker.offer().unwrap();
+    let answer = |offer| {
+        PairingSession::responder(identity(2, "victim"), offer, [7; 32], 1, false, 8).unwrap()
+    };
+
+    // The honest reveal is the only one the victim accepts.
+    let (mut victim, response) = answer(offer.clone());
+    let reveal = attacker.receive_response(response, 1).unwrap();
+    for challenge in 0..64_u8 {
+        let (mut victim, _) = answer(offer.clone());
+        let result = victim.receive_reveal(
+            PairingReveal {
+                challenge: [challenge; 32],
+                ..reveal.clone()
+            },
+            1,
+        );
+        if [challenge; 32] == reveal.challenge {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err().kind,
+                PairingErrorKind::CommitmentMismatch
+            );
+            assert_eq!(victim.state(), PairingState::Failed);
+            assert!(victim.presentation().is_err());
+        }
+    }
+
+    // The identity is part of the commitment as well.
+    let (mut swapped, _) = answer(PairingOffer {
+        initiator: identity(3, "attacker"),
+        ..offer
+    });
+    assert_eq!(
+        swapped.receive_reveal(reveal.clone(), 1).unwrap_err().kind,
+        PairingErrorKind::CommitmentMismatch
+    );
+
+    victim.receive_reveal(reveal, 1).unwrap();
+    assert_eq!(
+        attacker.presentation().unwrap().short_code,
+        victim.presentation().unwrap().short_code
+    );
+}
+
+#[test]
+fn the_offer_hides_the_challenge_and_both_challenges_shape_the_code() {
+    let code = |initiator: [u8; 32], responder: [u8; 32]| {
+        let mut session = start(identity(1, "desktop"), initiator);
+        assert_ne!(session.offer().unwrap().commitment, initiator);
+        let (_, response) = PairingSession::responder(
+            identity(2, "phone"),
+            session.offer().unwrap(),
+            responder,
+            1,
+            false,
+            8,
+        )
+        .unwrap();
+        session.receive_response(response.clone(), 1).unwrap();
+        // Revealing to a second responder would let it pick its answer afterwards.
+        assert!(session.receive_response(response, 1).is_err());
+        session
+    };
+    let shown = |session: PairingSession| session.presentation().unwrap().short_code;
+    let base = shown(code([1; 32], [2; 32]));
+    assert_ne!(base, shown(code([3; 32], [2; 32])));
+    assert_ne!(base, shown(code([1; 32], [3; 32])));
+}
+
+/// The complete relay: both honest devices end up with different codes.
+#[test]
+fn a_relaying_attacker_leaves_the_two_screens_different() {
+    let mut desktop = start(identity(1, "desktop"), [1; 32]);
+    let (_, to_desktop) = PairingSession::responder(
+        identity(9, "phone"),
+        desktop.offer().unwrap(),
+        [9; 32],
+        1,
+        false,
+        8,
+    )
+    .unwrap();
+    desktop.receive_response(to_desktop, 1).unwrap();
+
+    let mut to_phone = start(identity(9, "desktop"), [9; 32]);
+    let (mut phone, response) = PairingSession::responder(
+        identity(2, "phone"),
+        to_phone.offer().unwrap(),
+        [2; 32],
+        1,
+        false,
+        8,
+    )
+    .unwrap();
+    let reveal = to_phone.receive_response(response, 1).unwrap();
+    phone.receive_reveal(reveal, 1).unwrap();
+    assert_ne!(
+        desktop.presentation().unwrap().short_code,
+        phone.presentation().unwrap().short_code
+    );
 }
 
 #[test]

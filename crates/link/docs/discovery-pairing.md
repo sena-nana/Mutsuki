@@ -22,9 +22,23 @@ structured `RateLimited` errors.
 DistributedHost management tool may render `PairingPresentation` and submit confirm/reject/cancel/tick
 commands; the library opens no window, reads no product configuration, and never auto-confirms.
 
-The transcript binds both long-term `PeerId` values and public keys, negotiated Link protocol version,
-pairing method, and caller-supplied random challenge. The six-digit short code is derived from that
-transcript. `PairingCrypto` requires the identity owner to sign and verify the transcript; the pairing
+The ceremony exchanges three messages before anything is shown to the user:
+
+| Message | From | Carries |
+| --- | --- | --- |
+| `PairingOffer` | initiator | identity and a digest (commitment) of its random challenge |
+| `PairingResponse` | responder | identity and its own random challenge |
+| `PairingReveal` | initiator | the committed challenge, checked by the responder |
+
+Six digits can be searched offline in about a second. The commitment removes that option: each side is
+bound to its identity and challenge before the code can be computed, so an attacker relaying between two
+devices gets one blind guess in a million per attempt. Challenges must be fresh random bytes on both
+sides, and users must compare the codes on both screens before confirming.
+
+The transcript binds the pairing id, both long-term identities (`PeerId`, public key and display name),
+negotiated Link protocol version, pairing method, and both challenges. The short code is derived from
+that transcript. This is the v2 transcript: it does not interoperate with the earlier two-message
+ceremony, whose code an attacker could match. Existing trust records stay valid. `PairingCrypto` requires the identity owner to sign and verify the transcript; the pairing
 crate does not ship a fallback signature scheme. `ReplayGuard` rejects a reused challenge, deadlines
 produce `TimedOut`, and `PairingAttemptLimiter` independently bounds attempts and failures.
 
