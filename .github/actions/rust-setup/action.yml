@@ -11,6 +11,7 @@ runs:
     - name: Install sccache
       uses: mozilla-actions/sccache-action@v0.0.10
 
+    # ripgrep is for scripts/check-distributed-boundary.sh.
     - name: Install Linux desktop dependencies
       shell: bash
       run: |
@@ -20,6 +21,7 @@ runs:
           libappindicator3-dev \
           librsvg2-dev \
           patchelf \
+          ripgrep \
           xdg-utils
 
     - name: Set up Python
