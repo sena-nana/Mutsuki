@@ -137,6 +137,7 @@ impl ScriptedProvider {
         };
 
         Ok(AgentModelGenerateResult {
+            reasoning: None,
             message,
             stop_reason,
             tool_calls,

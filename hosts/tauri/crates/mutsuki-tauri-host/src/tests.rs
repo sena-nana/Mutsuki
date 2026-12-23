@@ -158,6 +158,7 @@ impl ModelProvider for TauriAgentProvider {
             .iter()
             .any(|message| message.role == AgentRole::Tool);
         Ok(AgentModelGenerateResult {
+            reasoning: None,
             message: AgentMessage::assistant(if completed_tool {
                 "tauri-agent-final"
             } else {

@@ -96,6 +96,7 @@ impl FlowScriptedProvider {
             cost_microunits: 0,
             raw: None,
             output_resource: None,
+            reasoning: None,
         })
     }
 }
