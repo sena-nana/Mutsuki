@@ -316,8 +316,9 @@ impl CoreRuntime {
         let (mut retained_registry, mut retired_registry) =
             old_registry.partition_by_plugins(&affected_plugins);
         let retired_runner_ids = retired_registry.runner_ids();
+        // Only the candidates' instance counts are checked, above: a retained runner may be lent
+        // out to a running dispatch right now, and is returned when that completes.
         retained_registry.absorb(candidate_registry);
-        retained_registry.validate_instance_counts()?;
         retained_registry.freeze(new_plan.registry_generation);
         // The retired half keeps the generation it was dispatched under so late completions can
         // still find it while it drains.

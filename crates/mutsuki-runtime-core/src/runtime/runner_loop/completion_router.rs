@@ -36,7 +36,7 @@ pub(super) fn complete_runner_dispatch(
         .task_leases
         .first()
         .map_or(0, |lease| lease.registry_generation);
-    let descriptors = runtime.descriptors_for_generation(dispatch_generation);
+    let descriptors = runtime.descriptors_for_dispatch(runner_id, dispatch_generation);
     let descriptor = descriptors
         .iter()
         .find(|descriptor| descriptor.runner_id == runner_id)
@@ -52,7 +52,7 @@ pub(super) fn complete_runner_dispatch(
     let result = completion.result;
     if let Some(runner) = completion.runner
         && let Some(mut rejected) = runtime
-            .registry_for_generation(dispatch_generation)
+            .registry_for_dispatch(descriptor.runner_id.as_str(), dispatch_generation)
             .put_runner(runner, dispatch_generation)
     {
         rejected.dispose()?;

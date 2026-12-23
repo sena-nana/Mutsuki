@@ -275,8 +275,9 @@ impl CoreRuntime {
                 .task_leases
                 .first()
                 .map_or(0, |lease| lease.registry_generation);
+            let runner_id = runner.descriptor().runner_id.clone();
             if let Some(mut rejected) = self
-                .registry_for_generation(generation)
+                .registry_for_dispatch(runner_id.as_str(), generation)
                 .put_runner(runner, generation)
             {
                 rejected.dispose()?;

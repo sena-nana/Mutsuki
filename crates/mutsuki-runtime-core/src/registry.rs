@@ -18,8 +18,10 @@ pub struct RunnerRegistry {
     descriptor_snapshot: Arc<[RunnerDescriptor]>,
     heartbeats: HashMap<RunnerId, RunnerHeartbeat>,
     capabilities: HashMap<RunnerId, RunnerCapabilityDeclaration>,
+    /// Registry generation each runner's instances joined under. A targeted reload retains the
+    /// runners it does not replace, so they serve dispatches of every generation since.
+    introduced: HashMap<RunnerId, u64>,
     frozen: bool,
-    generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,16 +171,28 @@ impl RunnerRegistry {
             .and_then(|mut runners| runners.pop()))
     }
 
-    /// Seals the registry against further registration and records which registry generation the
-    /// instances inside it belong to. The generation is what lets a completion that outlived a
-    /// reload find its way back to the registry that handed out its runner.
+    /// Seals the registry against further registration and records `generation` as the one its new
+    /// runners joined under; retained runners keep theirs. That is what lets a completion that
+    /// outlived a reload find its way back to the registry that handed out its runner.
     pub fn freeze(&mut self, generation: u64) {
         self.frozen = true;
-        self.generation = generation;
+        for runner_id in self.descriptors.keys() {
+            self.introduced
+                .entry(runner_id.clone())
+                .or_insert(generation);
+        }
     }
 
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
+    /// Whether a dispatch of `runner_id` issued under `generation` used an instance of this
+    /// registry rather than one a later reload replaced. Generation 0 means "unversioned", which
+    /// is what tests and single-generation embeddings use.
+    pub(crate) fn owns_dispatch(&self, runner_id: &str, generation: u64) -> bool {
+        self.descriptors.contains_key(runner_id)
+            && (generation == 0
+                || self
+                    .introduced
+                    .get(runner_id)
+                    .is_none_or(|introduced| *introduced <= generation))
     }
 
     pub(crate) fn validate_instance_counts(&self) -> RuntimeResult<()> {
@@ -329,15 +343,7 @@ impl RunnerRegistry {
         instance_generation: u64,
     ) -> Option<Box<dyn Runner>> {
         let runner_id = RunnerId::from(runner.descriptor().runner_id.as_str());
-        // Generation 0 means "unversioned", which is what tests and single-generation embeddings
-        // use; only reject when both sides carry a real generation and they disagree.
-        if instance_generation != 0
-            && self.generation != 0
-            && instance_generation != self.generation
-        {
-            return Some(runner);
-        }
-        if !self.descriptors.contains_key(&runner_id) {
+        if !self.owns_dispatch(runner_id.as_str(), instance_generation) {
             return Some(runner);
         }
         self.runners.entry(runner_id).or_default().push(runner);
@@ -355,14 +361,8 @@ impl RunnerRegistry {
         mut self,
         plugin_ids: &std::collections::BTreeSet<PluginId>,
     ) -> (Self, Self) {
-        let mut retained = Self {
-            generation: self.generation,
-            ..Self::default()
-        };
-        let mut selected = Self {
-            generation: self.generation,
-            ..Self::default()
-        };
+        let mut retained = Self::default();
+        let mut selected = Self::default();
         let descriptors = std::mem::take(&mut self.descriptors);
         for (runner_id, descriptor) in descriptors {
             let target = if plugin_ids.contains(descriptor.plugin_id.as_str()) {
@@ -382,6 +382,9 @@ impl RunnerRegistry {
             if let Some(capability) = self.capabilities.remove(&runner_id) {
                 target.capabilities.insert(runner_id.clone(), capability);
             }
+            if let Some(introduced) = self.introduced.remove(&runner_id) {
+                target.introduced.insert(runner_id.clone(), introduced);
+            }
             target.descriptors.insert(runner_id, descriptor);
         }
         retained.rebuild_descriptor_snapshot();
@@ -390,6 +393,11 @@ impl RunnerRegistry {
     }
 
     pub(crate) fn absorb(&mut self, mut other: Self) {
+        for runner_id in other.descriptors.keys() {
+            self.introduced.remove(runner_id);
+        }
+        self.introduced
+            .extend(std::mem::take(&mut other.introduced));
         self.runners.extend(std::mem::take(&mut other.runners));
         self.async_handlers
             .extend(std::mem::take(&mut other.async_handlers));

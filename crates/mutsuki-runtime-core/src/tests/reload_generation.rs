@@ -218,6 +218,100 @@ fn completion_that_outlives_a_reload_settles_its_own_draining_generation() {
     assert!(!recorded.iter().any(|call| call.ends_with("after-reload")));
 }
 
+/// A targeted reload only waits for the plugins it replaces, so a retained plugin may be executing
+/// a dispatch while the registry is swapped. Its instance is merely lent out: the reload must
+/// neither fail nor retire it, even while a replaced plugin of the same generation is draining.
+#[test]
+fn targeted_reload_keeps_a_retained_runner_that_is_lent_out() {
+    let retained = runner_descriptor("retained", "effect.retained", RunnerPurity::Effectful);
+    let replaced = |generation| {
+        let mut descriptor =
+            runner_descriptor("replaced", "effect.replaced", RunnerPurity::Effectful);
+        descriptor.plugin_id = "plugin-b".into();
+        descriptor.plugin_generation = generation;
+        descriptor
+    };
+    let plan = |generation| {
+        let mut plan = load_plan(vec![retained.clone()], Vec::new());
+        let mut other = load_plan(vec![replaced(generation)], Vec::new())
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.plugin_id == "plugin-a")
+            .expect("fixture plugin");
+        other.plugin_id = "plugin-b".into();
+        plan.plugins.push(other);
+        plan.registry_generation = generation;
+        plan
+    };
+    let retained_calls = Arc::new(Mutex::new(Vec::new()));
+    let replaced_calls = Arc::new(Mutex::new(Vec::new()));
+    let runners: Vec<Box<dyn Runner>> = runners_with_kernel!(
+        Box::new(CompletingRunner::new(
+            retained.clone(),
+            retained_calls.clone()
+        )),
+        Box::new(CompletingRunner::new(replaced(1), replaced_calls.clone())),
+    );
+    let mut runtime = CoreRuntime::boot(plan(1), runners).unwrap();
+    for (task, protocol) in [
+        ("retained-1", "effect.retained"),
+        ("replaced-1", "effect.replaced"),
+    ] {
+        runtime
+            .enqueue_task(Task::new(task, protocol, json!({})))
+            .unwrap();
+    }
+    let (_, dispatches) = runtime
+        .claim_ready_dispatches(
+            |_descriptor, _load, _step, _generation| {
+                Ok(ScheduleDecision::new("test", 1, "claim").clamp_to(1))
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(dispatches.len(), 2);
+
+    for generation in 2..=3 {
+        runtime
+            .reload_targeted_with_async_handlers(
+                plan(generation),
+                vec![completed_runner!(replaced(generation))],
+                Vec::new(),
+                ["plugin-b".into()].into(),
+            )
+            .unwrap();
+    }
+
+    for dispatch in dispatches {
+        runtime
+            .complete_runner_dispatch(execute_dispatch(dispatch))
+            .unwrap();
+    }
+    runtime.settle_draining_generations().unwrap();
+    assert_eq!(runtime.draining_generation_count(), 0);
+    runtime
+        .enqueue_task(Task::new("retained-2", "effect.retained", json!({})))
+        .unwrap();
+    runtime.run_until_idle(4).unwrap();
+
+    for task in ["retained-1", "replaced-1", "retained-2"] {
+        assert_eq!(
+            runtime.tasks().get(task).unwrap().status,
+            TaskStatus::Completed,
+            "{task}"
+        );
+    }
+    let disposed = |calls: &Arc<Mutex<Vec<String>>>| {
+        calls
+            .lock()
+            .expect("calls mutex poisoned")
+            .iter()
+            .any(|call| call.starts_with("dispose:"))
+    };
+    assert!(!disposed(&retained_calls));
+    assert!(disposed(&replaced_calls));
+}
+
 #[test]
 fn reload_keeps_polluted_running_invocation_in_draining_generation() {
     let effect_v1 = runner_descriptor("effect.chat", "effect.chat.send", RunnerPurity::Effectful);

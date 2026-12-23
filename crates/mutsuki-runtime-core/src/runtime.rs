@@ -168,41 +168,49 @@ impl CoreRuntime {
         &self.generation_states
     }
 
-    /// Resolves the registry that handed out a dispatch, given the generation recorded on its
-    /// lease.
+    /// Index of the draining generation that handed out a dispatch, or `None` when the active
+    /// registry did.
     ///
-    /// A dispatch can outlive the reload that replaced the active registry. Its completion must
-    /// be reconciled against the registry it was dispatched from, not whatever is active now:
-    /// the active registry may no longer declare that runner at all, and returning the borrowed
-    /// instance to it would leak a retired plugin generation into live dispatch.
-    pub(crate) fn registry_for_generation(&mut self, generation: u64) -> &mut RunnerRegistry {
-        if generation == 0 || generation == self.registry.generation() {
-            return &mut self.registry;
+    /// A dispatch can outlive the reload that replaced its runner. Its completion must be
+    /// reconciled against the registry it was dispatched from, not whatever is active now: the
+    /// active registry may no longer declare that runner at all, and returning the borrowed
+    /// instance to it would leak a retired plugin generation into live dispatch. A runner that a
+    /// targeted reload retained is still the active registry's, whatever generation its lease has.
+    fn draining_owner(&self, runner_id: &str, generation: u64) -> Option<usize> {
+        if generation == 0 || self.registry.owns_dispatch(runner_id, generation) {
+            return None;
         }
-        if let Some(index) = self
-            .draining_generations
-            .iter()
-            .position(|draining| draining.registry_generation == generation)
-        {
-            return &mut self.draining_generations[index].registry;
-        }
-        &mut self.registry
+        // Newest first: an older generation of the same runner also predates this dispatch.
+        self.draining_generations.iter().rposition(|draining| {
+            generation <= draining.registry_generation
+                && draining.registry.owns_dispatch(runner_id, generation)
+        })
     }
 
-    pub(crate) fn descriptors_for_generation(
+    pub(crate) fn registry_for_dispatch(
+        &mut self,
+        runner_id: &str,
+        generation: u64,
+    ) -> &mut RunnerRegistry {
+        match self.draining_owner(runner_id, generation) {
+            Some(index) => &mut self.draining_generations[index].registry,
+            None => &mut self.registry,
+        }
+    }
+
+    pub(crate) fn descriptors_for_dispatch(
         &self,
+        runner_id: &str,
         generation: u64,
     ) -> Arc<[mutsuki_runtime_contracts::RunnerDescriptor]> {
-        if generation == 0 || generation == self.registry.generation() {
-            return self.registry.descriptor_snapshot();
-        }
-        self.draining_generations
-            .iter()
-            .find(|draining| draining.registry_generation == generation)
-            .map_or_else(
-                || self.registry.descriptor_snapshot(),
-                |draining| draining.registry.descriptor_snapshot(),
-            )
+        self.draining_owner(runner_id, generation).map_or_else(
+            || self.registry.descriptor_snapshot(),
+            |index| {
+                self.draining_generations[index]
+                    .registry
+                    .descriptor_snapshot()
+            },
+        )
     }
 
     pub fn current_step(&self) -> u64 {
