@@ -31,7 +31,8 @@ encrypted Link session on top; fallback policy cannot relabel TCP as secure.
 ## QUIC
 
 `mutsuki-link-quic` always receives caller-supplied Quinn client/server crypto configuration, so
-certificate issuance and peer trust remain injectable. It reserves separate QUIC bidirectional
+certificate issuance and peer trust remain injectable. `peer_certificates` and `export_key` give the
+caller what it needs to build `TransportSecurityEvidence` from the TLS session itself. It reserves separate QUIC bidirectional
 streams for Link control and data traffic, but never exposes QUIC stream ids to application
 protocols. Optional datagrams and current RTT are available through the transport-neutral connection.
 QUIC connection migration remains available through Quinn's stable connection handle.

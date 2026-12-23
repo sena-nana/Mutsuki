@@ -159,6 +159,42 @@ impl QuicConnection {
         }
     }
 
+    /// The certificate chain the peer authenticated with, leaf first, in DER.
+    ///
+    /// Empty when the TLS configuration did not ask the peer for a certificate,
+    /// which is the default for clients seen by a server. The chain has only passed
+    /// the caller-supplied TLS verifier; mapping it to a trusted `PeerId` stays with
+    /// the caller.
+    pub fn peer_certificates(&self) -> Vec<Vec<u8>> {
+        self.connection
+            .peer_identity()
+            .and_then(|identity| {
+                identity
+                    .downcast::<Vec<quinn::rustls::pki_types::CertificateDer<'static>>>()
+                    .ok()
+            })
+            .map(|chain| chain.iter().map(|der| der.to_vec()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Derives 32 bytes bound to this TLS session (RFC 5705 exporter).
+    ///
+    /// Both ends get the same value for the same `label` and `context`, and another
+    /// connection never does. Use it to tie a signature or pairing transcript to this
+    /// connection, or as the `key_id` of a `SessionKeyBinding`.
+    pub fn export_key(&self, label: &[u8], context: &[u8]) -> Result<[u8; 32], TransportError> {
+        let mut key = [0; 32];
+        self.connection
+            .export_keying_material(&mut key, label, context)
+            .map_err(|_| {
+                TransportError::new(
+                    TransportErrorKind::Other,
+                    "QUIC session key export was rejected",
+                )
+            })?;
+        Ok(key)
+    }
+
     pub const fn security_level(&self) -> SecurityLevel {
         SecurityLevel::AuthenticatedEncrypted
     }
@@ -827,6 +863,117 @@ mod tests {
         roots.add(certificate).unwrap();
         let client = ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
         (server, client)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mutual_tls_identifies_each_peer_and_binds_each_session() {
+        let identity = || {
+            let generated =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+            let key =
+                rustls::pki_types::PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
+            (generated.cert.der().clone(), key)
+        };
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let (server_certificate, server_key) = identity();
+        let clients = [identity(), identity()];
+
+        let mut trusted_clients = RootCertStore::empty();
+        for (certificate, _) in &clients {
+            trusted_clients.add(certificate.clone()).unwrap();
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(trusted_clients),
+            Arc::clone(&provider),
+        )
+        .build()
+        .unwrap();
+        let server_tls = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![server_certificate.clone()], server_key.into())
+            .unwrap();
+        let listener = QuicListener::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            EndpointId::from_bytes([2; 16]),
+            ServerConfig::with_crypto(Arc::new(
+                quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
+            )),
+            QuicOptions::default(),
+        )
+        .unwrap();
+
+        let mut keys = Vec::new();
+        for (certificate, key) in clients {
+            let mut roots = RootCertStore::empty();
+            roots.add(server_certificate.clone()).unwrap();
+            let client_tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_client_auth_cert(vec![certificate.clone()], key.into())
+                .unwrap();
+            let connector = QuicConnector::new(
+                "127.0.0.1:0".parse().unwrap(),
+                ClientConfig::new(Arc::new(
+                    quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+                )),
+                QuicOptions::default(),
+            )
+            .unwrap();
+            let context = ConnectContext::default();
+            let (server, client) = tokio::join!(
+                listener.accept(EndpointId::from_bytes([1; 16])),
+                connector.connect(
+                    listener.local_addr().unwrap(),
+                    "localhost",
+                    EndpointId::from_bytes([1; 16]),
+                    EndpointId::from_bytes([2; 16]),
+                    &context,
+                )
+            );
+            let (server, client) = (server.unwrap(), client.unwrap());
+            assert_eq!(server.peer_certificates(), [certificate.to_vec()]);
+            assert_eq!(client.peer_certificates(), [server_certificate.to_vec()]);
+            let key = server.export_key(b"link test", b"context").unwrap();
+            assert_eq!(key, client.export_key(b"link test", b"context").unwrap());
+            assert_ne!(key, client.export_key(b"other", b"context").unwrap());
+            assert_ne!(key, client.export_key(b"link test", b"other").unwrap());
+            keys.push(key);
+        }
+        assert_ne!(keys[0], keys[1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_anonymous_client_has_no_certificates() {
+        let (server_config, client_config) = crypto_configs();
+        let listener = QuicListener::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            EndpointId::from_bytes([2; 16]),
+            server_config,
+            QuicOptions::default(),
+        )
+        .unwrap();
+        let connector = QuicConnector::new(
+            "127.0.0.1:0".parse().unwrap(),
+            client_config,
+            QuicOptions::default(),
+        )
+        .unwrap();
+        let context = ConnectContext::default();
+        let (server, client) = tokio::join!(
+            listener.accept(EndpointId::from_bytes([1; 16])),
+            connector.connect(
+                listener.local_addr().unwrap(),
+                "localhost",
+                EndpointId::from_bytes([1; 16]),
+                EndpointId::from_bytes([2; 16]),
+                &context,
+            )
+        );
+        assert!(server.unwrap().peer_certificates().is_empty());
+        assert_eq!(client.unwrap().peer_certificates().len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

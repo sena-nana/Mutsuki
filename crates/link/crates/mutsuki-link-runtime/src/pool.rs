@@ -38,6 +38,13 @@ impl InboundConnect {
         self.provisional_remote_endpoint
     }
 
+    /// The unauthenticated connection, for checking `peer_certificates` before admission.
+    pub fn connection(&self) -> &QuicConnection {
+        self.connection
+            .as_ref()
+            .expect("connection is present until admission")
+    }
+
     fn take_connection(&mut self) -> Option<QuicConnection> {
         self.connection.take()
     }
