@@ -25,6 +25,10 @@ current account/service identity, and remove stale endpoints during controlled s
   Link configuration, logs, QR codes, discovery metadata, or trust records.
 - Prefer the opt-in system keyring store. If the file trust store is used, protect its directory with
   account-only permissions and encrypted storage. Link bounds file size, record count, and fields.
+- Derive the accepted peer from `QuicConnection::peer_certificates`, never from fields the peer sends.
+  Require client certificates in the server TLS configuration, otherwise the list is empty.
+- Tie first pairing to the connection it runs over: require that the certificate key is the pairing
+  `public_key`, or sign `QuicConnection::export_key` with it.
 - Pairing requires bilateral transcript confirmation. Discovery candidates are untrusted and never
   become `PeerId` values by discovery alone.
 - Rotation raises the accepted key epoch and rejects the old key. Revocation immediately blocks

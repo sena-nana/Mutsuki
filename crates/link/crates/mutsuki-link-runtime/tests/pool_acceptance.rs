@@ -126,13 +126,18 @@ async fn dial_pair(
     let connect =
         client.connect_outbound(peer(0x10), address, endpoint(0x10), Some("localhost"), None);
     let (inbound, connected) = tokio::join!(accept, connect);
-    connected.expect("outbound connect");
-    hub.admit_inbound(
-        inbound.expect("inbound accept"),
-        remote_peer,
-        remote_endpoint,
-    )
-    .expect("admit inbound");
+    let connected = connected.expect("outbound connect");
+    let inbound = inbound.expect("inbound accept");
+    // Both ends can check who they talk to before trusting the session.
+    assert_eq!(
+        inbound.connection().export_key(b"pool test", b"").unwrap(),
+        connected
+            .connection()
+            .export_key(b"pool test", b"")
+            .unwrap()
+    );
+    hub.admit_inbound(inbound, remote_peer, remote_endpoint)
+        .expect("admit inbound");
     client
 }
 

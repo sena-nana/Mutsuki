@@ -20,8 +20,8 @@ mod trust;
 pub use ceremony::{
     LongTermIdentity, PairingConfirmation, PairingCrypto, PairingError, PairingErrorKind,
     PairingEvent, PairingId, PairingMethod, PairingOffer, PairingPresentation, PairingResponse,
-    PairingRole, PairingSession, PairingState, PairingTermination, PairingTerminationReason,
-    ReplayGuard,
+    PairingReveal, PairingRole, PairingSession, PairingState, PairingTermination,
+    PairingTerminationReason, ReplayGuard,
 };
 pub use file_store::FileTrustStore;
 #[cfg(feature = "system-keyring")]

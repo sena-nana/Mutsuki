@@ -51,7 +51,7 @@ and releases the listener permit.
 
 Inbound connections leave the pool as `InboundConnect` / `PoolEvent::InboundAwaitingAuth`.
 **Admission is not trust.** The host must validate pairing / certificate / public key evidence
-before calling `admit_inbound`. The pool never upserts a trust store and never auto-trusts
+(`InboundConnect::connection().peer_certificates()`) before calling `admit_inbound`. The pool never upserts a trust store and never auto-trusts
 discovery candidates.
 
 ## Budgets and limits
