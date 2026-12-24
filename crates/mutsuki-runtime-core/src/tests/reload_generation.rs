@@ -353,3 +353,105 @@ fn reload_keeps_polluted_running_invocation_in_draining_generation() {
         })
     );
 }
+
+#[test]
+fn tasks_fail_only_while_no_instance_of_any_accepting_runner_is_left() {
+    let mut worker = runner_descriptor("worker", "raw.input", RunnerPurity::Pure);
+    worker.concurrency = RunnerConcurrency::Sharded { instances: 2 };
+    worker.batch.max_batch_entries = 1;
+    worker.batch.preferred_batch_size = 1;
+    worker.batch.max_inflight_batches = 2;
+    worker.accepted_protocol_ids.push("shared.input".into());
+    let backup = runner_descriptor("backup", "shared.input", RunnerPurity::Pure);
+    let descriptors = |generation| {
+        [&worker, &backup].map(|descriptor| {
+            let mut descriptor = descriptor.clone();
+            descriptor.plugin_generation = generation;
+            descriptor
+        })
+    };
+    let runners = |generation: u64| -> Vec<Box<dyn Runner>> {
+        let [worker, backup] = descriptors(generation);
+        runners_with_kernel!(
+            generation;
+            completed_runner!(worker.clone()),
+            completed_runner!(worker),
+            completed_runner!(backup)
+        )
+    };
+    let plan = |generation| {
+        let mut plan = load_plan(descriptors(generation).to_vec(), Vec::new());
+        plan.registry_generation = generation;
+        plan
+    };
+    let mut runtime = CoreRuntime::boot(plan(1), runners(1)).unwrap();
+    let submit = |runtime: &mut CoreRuntime, id: &str, protocol: &str| {
+        runtime
+            .submit_task(Task::new(id, protocol, json!({})))
+            .unwrap();
+    };
+    let ended = |runtime: &mut CoreRuntime, id: &str| {
+        runtime.run_until_idle(4).unwrap();
+        let record = runtime.tasks().get(id).unwrap();
+        let code = record.failure.as_ref().map(|error| error.code.clone());
+        (record.status.clone(), code)
+    };
+    let lose_one = |runtime: &mut CoreRuntime, id: &str| {
+        submit(runtime, id, "raw.input");
+        let (_, mut dispatches) = runtime
+            .claim_ready_dispatches(
+                |_, _, _, _| Ok(ScheduleDecision::new("test", 1, "test")),
+                None,
+            )
+            .unwrap();
+        assert_eq!(dispatches.len(), 1);
+        let failure = RuntimeError::new("test.lost", "test", "worker");
+        runtime.retire_runner_instance("worker", failure).unwrap();
+        dispatches.remove(0)
+    };
+
+    let first = lose_one(&mut runtime, "stuck-1");
+    submit(&mut runtime, "second-instance", "raw.input");
+    assert_eq!(
+        ended(&mut runtime, "second-instance"),
+        (TaskStatus::Completed, None)
+    );
+
+    let second = lose_one(&mut runtime, "stuck-2");
+    submit(&mut runtime, "nobody", "raw.input");
+    assert_eq!(
+        ended(&mut runtime, "nobody"),
+        (TaskStatus::Failed, Some("test.lost".into()))
+    );
+    submit(&mut runtime, "other-runner", "shared.input");
+    assert_eq!(
+        ended(&mut runtime, "other-runner"),
+        (TaskStatus::Completed, None)
+    );
+
+    for dispatch in [first, second] {
+        let error = RuntimeError::new("test.stopped", "test", "worker");
+        runtime
+            .complete_runner_dispatch(RunnerCompletion {
+                runner: None,
+                task_leases: dispatch.task_leases,
+                batch_id: dispatch.batch.batch_id,
+                expected_entries: dispatch.batch.entries,
+                result: Err(RuntimeFailure::new(error)),
+            })
+            .unwrap();
+    }
+    runtime
+        .reload_targeted_with_async_handlers(
+            plan(2),
+            runners(2),
+            Vec::new(),
+            ["plugin-a".into()].into(),
+        )
+        .unwrap();
+    submit(&mut runtime, "reloaded", "raw.input");
+    assert_eq!(
+        ended(&mut runtime, "reloaded"),
+        (TaskStatus::Completed, None)
+    );
+}

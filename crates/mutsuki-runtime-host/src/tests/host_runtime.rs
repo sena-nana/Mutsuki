@@ -1296,6 +1296,199 @@ fn host_runtime_reload_waits_for_in_flight_worker_before_swap() {
 }
 
 #[test]
+fn reload_brings_an_isolated_runner_back_once_its_last_call_returned() {
+    let work = descriptor_with_class("reload.runner", "reload.work", ExecutionClass::Blocking);
+    let host = |run: Box<dyn FnMut() + Send>| {
+        let mut run = run;
+        let mut host = RuntimeBootstrapper::new();
+        host.register_manifest(runner_manifest("plugin-a", vec![work.clone()]));
+        host.register_runner(Box::new(NativeRunner::new(
+            work.clone(),
+            move |_ctx, task| {
+                run();
+                Ok(RunnerResult::completed(task.task_id))
+            },
+        )));
+        host
+    };
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let stuck = Box::new(move || {
+        started_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    let mut runtime = host(stuck)
+        .into_host_runtime_with_config(
+            runtime_profile(),
+            HostRuntimeConfig {
+                event_driven: true,
+                cancel_grace_period: Some(Duration::from_millis(20)),
+                ..HostRuntimeConfig::default()
+            },
+        )
+        .unwrap();
+    let submit = |runtime: &HostRuntime, id: &str| {
+        runtime
+            .submit_task(Task::new(id, "reload.work", json!({})))
+            .unwrap()
+    };
+    let reload = |runtime: &mut HostRuntime, drain: u64| {
+        let fresh = host(Box::new(|| {}))
+            .prepare_reload(runtime_profile(), 2)
+            .unwrap();
+        runtime.reload(fresh, Duration::from_millis(drain))
+    };
+    let first = submit(&runtime, "first");
+    started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    HostControl::cancel_task(&runtime, &first).unwrap();
+    submit(&runtime, "queued");
+    wait_for_task_status(&runtime, "queued", TaskStatus::Failed);
+
+    // The old instance is still at work, so a new one would run next to it.
+    assert!(reload(&mut runtime, 50).is_err());
+
+    release_tx.send(()).unwrap();
+    reload(&mut runtime, 5_000).unwrap();
+    submit(&runtime, "reloaded");
+    wait_for_task_status(&runtime, "reloaded", TaskStatus::Completed);
+}
+
+#[test]
+fn reload_starts_no_queued_work_while_a_cancelled_call_is_given_up() {
+    let descriptors = ["a", "b"].map(|name| {
+        descriptor_with_class(
+            &format!("{name}.runner"),
+            &format!("{name}.work"),
+            ExecutionClass::Blocking,
+        )
+    });
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let host = |generation: u64| {
+        let mut host = RuntimeBootstrapper::new();
+        host.register_manifest(runner_manifest("plugin-a", descriptors.to_vec()));
+        for descriptor in descriptors.clone() {
+            let started = started.clone();
+            host.register_runner(Box::new(NativeRunner::new(
+                descriptor,
+                move |_ctx, task: Task| {
+                    let id = task.task_id.to_string();
+                    started.lock().unwrap().push((generation, id.clone()));
+                    if generation == 1 {
+                        std::thread::sleep(Duration::from_millis(match id.as_str() {
+                            "stuck" => 600,
+                            "b-short" => 200,
+                            _ => 5_000,
+                        }));
+                    }
+                    Ok(RunnerResult::completed(task.task_id))
+                },
+            )));
+        }
+        host
+    };
+    let mut runtime = host(1)
+        .into_host_runtime_with_config(
+            runtime_profile(),
+            HostRuntimeConfig {
+                event_driven: true,
+                blocking_threads: 2,
+                cancel_grace_period: Some(Duration::from_millis(300)),
+                ..HostRuntimeConfig::default()
+            },
+        )
+        .unwrap();
+    let submit = |id: &str, protocol: &str| {
+        runtime
+            .submit_task(Task::new(id, protocol, json!({})))
+            .unwrap()
+    };
+    let stuck = submit("stuck", "a.work");
+    submit("b-short", "b.work");
+    let has_started = |id: &str| started.lock().unwrap().contains(&(1, id.to_string()));
+    let waiting_since = Instant::now();
+    while !(has_started("stuck") && has_started("b-short")) {
+        assert!(waiting_since.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    submit("a-queued", "a.work");
+    submit("b-long", "b.work");
+    HostControl::cancel_task(&runtime, &stuck).unwrap();
+
+    let prepared = host(2).prepare_reload(runtime_profile(), 2).unwrap();
+    runtime.reload(prepared, Duration::from_secs(4)).unwrap();
+
+    wait_for_task_status(&runtime, "b-long", TaskStatus::Completed);
+    assert!(started.lock().unwrap().contains(&(2, "b-long".into())));
+}
+
+#[test]
+fn queued_work_goes_on_after_a_reload_that_failed() {
+    let work = descriptor_with_class("a.runner", "a.work", ExecutionClass::Blocking);
+    let other = descriptor_with_class("b.runner", "b.work", ExecutionClass::Blocking);
+    let host = |release: mpsc::Receiver<()>, started: mpsc::Sender<()>| {
+        let mut host = RuntimeBootstrapper::new();
+        host.register_manifest(runner_manifest(
+            "plugin-a",
+            vec![work.clone(), other.clone()],
+        ));
+        host.register_runner(Box::new(NativeRunner::new(
+            work.clone(),
+            move |_ctx, task| {
+                started.send(()).unwrap();
+                release.recv().unwrap();
+                Ok(RunnerResult::completed(task.task_id))
+            },
+        )));
+        host.register_runner(Box::new(NativeRunner::new(other.clone(), |_ctx, task| {
+            if task.task_id == "b-short" {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(RunnerResult::completed(task.task_id))
+        })));
+        host
+    };
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let mut runtime = host(release_rx, started_tx)
+        .into_host_runtime_with_config(
+            runtime_profile(),
+            HostRuntimeConfig {
+                event_driven: true,
+                ..HostRuntimeConfig::default()
+            },
+        )
+        .unwrap();
+    for (id, protocol) in [("a", "a.work"), ("b-short", "b.work"), ("b-next", "b.work")] {
+        runtime
+            .submit_task(Task::new(id, protocol, json!({})))
+            .unwrap();
+    }
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let prepared = host(mpsc::channel().1, mpsc::channel().0)
+        .prepare_reload(runtime_profile(), 2)
+        .unwrap();
+    assert!(
+        runtime
+            .reload(prepared, Duration::from_millis(400))
+            .is_err()
+    );
+
+    let next = TaskHandle {
+        task_id: "b-next".into(),
+        protocol_id: "b.work".into(),
+        target_binding_id: None,
+        cancel_policy: CancelPolicy::Cascade,
+        trace_id: None,
+        correlation_id: None,
+    };
+    let states = runtime.wait_task_states(vec![next], Duration::from_secs(5));
+    let status = states.unwrap().remove(0).status;
+    release_tx.send(()).unwrap();
+    assert_eq!(status, Some(TaskStatus::Completed));
+}
+
+#[test]
 fn split_reload_keeps_host_runtime_reachable_while_actor_drains() {
     let runner_descriptor =
         descriptor_with_class("split.runner", "split.work", ExecutionClass::Blocking);
@@ -2271,8 +2464,9 @@ fn one_hundred_native_hangs_do_not_create_unbounded_replacement_threads() {
     wake.notify_all();
 }
 
+#[cfg(unix)]
 #[test]
-fn hard_timeout_terminates_process_runner_and_recovers_capacity() {
+fn killed_process_runner_comes_back_for_queued_and_later_tasks() {
     let runner_descriptor =
         descriptor_with_class("process.runner", "process.work", ExecutionClass::Script);
     let marker = std::env::temp_dir().join(format!(
@@ -2281,8 +2475,11 @@ fn hard_timeout_terminates_process_runner_and_recovers_capacity() {
     ));
     let _ = std::fs::remove_file(&marker);
     let spec = ProcessRunnerSpec {
-        command: std::env::current_exe().unwrap(),
+        command: "/bin/sh".into(),
         args: vec![
+            "-c".into(),
+            r#"exec 3>&1 >/dev/null; exec "$0" "$@""#.into(),
+            std::env::current_exe().unwrap().to_string_lossy().into(),
             "--exact".into(),
             "tests::host_runtime::process_runner_helper".into(),
             "--ignored".into(),
@@ -2299,38 +2496,34 @@ fn hard_timeout_terminates_process_runner_and_recovers_capacity() {
     host.register_manifest(runner_manifest("plugin-a", vec![runner_descriptor]));
     host.register_runner(Box::new(runner));
     let config = HostRuntimeConfig {
+        event_driven: true,
         blocking_threads: 1,
         max_isolated_workers: 1,
-        default_runner_limits: RunnerLimits {
-            wall_clock_deadline: Some(Duration::from_millis(50)),
-            ..RunnerLimits::default()
-        },
+        cancel_grace_period: Some(Duration::from_millis(50)),
         ..HostRuntimeConfig::default()
     };
-    let mut runtime = host
+    let runtime = host
         .into_host_runtime_with_config(runtime_profile(), config)
         .unwrap();
+    let submit = |id: &str| {
+        runtime
+            .submit_task(Task::new(id, "process.work", json!({})))
+            .unwrap()
+    };
+    let end_status = |handle: &TaskHandle| {
+        let states = runtime.wait_task_states(vec![handle.clone()], Duration::from_secs(10));
+        states.unwrap().remove(0).status
+    };
 
-    runtime
-        .dispatch(HostRuntimeCommand::SubmitTask(Box::new(Task::new(
-            "process-hang-1",
-            "process.work",
-            json!({}),
-        ))))
-        .unwrap();
-    runtime.dispatch(HostRuntimeCommand::TickOnce).unwrap();
-    std::thread::sleep(Duration::from_millis(80));
-    runtime.dispatch(HostRuntimeCommand::TickOnce).unwrap();
-    wait_for_status(&mut runtime, "process-hang-1", TaskStatus::Cancelled);
+    let hang = submit("process-hang");
+    wait_for_task_status(&runtime, "process-hang", TaskStatus::Running);
+    let queued = submit("process-queued");
+    HostControl::cancel_task(&runtime, &hang).unwrap();
 
-    runtime
-        .dispatch(HostRuntimeCommand::SubmitTask(Box::new(Task::new(
-            "process-recovers-1",
-            "process.work",
-            json!({}),
-        ))))
-        .unwrap();
-    wait_for_status(&mut runtime, "process-recovers-1", TaskStatus::Completed);
+    assert_eq!(end_status(&hang), Some(TaskStatus::Cancelled));
+    assert_eq!(end_status(&queued), Some(TaskStatus::Completed));
+    let later = submit("process-later");
+    assert_eq!(end_status(&later), Some(TaskStatus::Completed));
 
     let blocking = runtime
         .worker_pools()
@@ -2344,6 +2537,7 @@ fn hard_timeout_terminates_process_runner_and_recovers_capacity() {
     let _ = std::fs::remove_file(marker);
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore]
 fn process_runner_helper() {
@@ -2363,8 +2557,11 @@ fn process_runner_helper() {
     }
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
-    let stdout = std::io::stdout();
-    let mut output = stdout.lock();
+    // The test harness prints to stdout itself.
+    let mut output = std::fs::OpenOptions::new()
+        .append(true)
+        .open("/dev/fd/3")
+        .unwrap();
     while let Some(frame) = read_binary_frame_bytes(&mut input, DEFAULT_WIRE_LIMITS).unwrap() {
         if first_process {
             loop {
@@ -2754,10 +2951,13 @@ fn wait_for_dispose(runtime: &mut HostRuntime, disposed: &Arc<Mutex<bool>>) {
 }
 
 fn wait_for_status(runtime: &mut HostRuntime, task_id: &str, expected: TaskStatus) {
-    for _ in 0..10 {
-        if runtime.task_status(task_id) == Some(expected.clone()) {
-            return;
-        }
+    let started = Instant::now();
+    while runtime.task_status(task_id) != Some(expected.clone()) {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "task {task_id} did not reach {expected:?}; current status: {:?}",
+            runtime.task_status(task_id)
+        );
         runtime
             .dispatch(HostRuntimeCommand::RunUntilIdle { max_ticks: 4 })
             .unwrap();

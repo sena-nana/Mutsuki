@@ -131,3 +131,26 @@ async def test_pending_cancel_is_scoped_by_runner_and_bounded() -> None:
         single_test_batch(task),
     )
     assert runner_b.contexts[0].cancel_requested is False
+
+
+@pytest.mark.asyncio
+async def test_cancels_of_known_tasks_leave_room_for_early_ones() -> None:
+    class HoldingRunner(CaptureContextRunner):
+        async def cancel(self, invocation_id: str) -> bool:
+            return invocation_id.startswith("held-")
+
+    backend = PythonRunnerBackend(max_pending_cancels=1)
+    runner = HoldingRunner(echo_descriptor())
+    backend.register_runner(runner)
+    task = replace(Task.new("task-1", "raw.input"), lease_id=TaskLeaseId("task-lease-test"))
+    await backend.run_batch_runner("echo.runner", runner_context(), single_test_batch(task))
+
+    for known in ("held-1", "held-2", "held-3", "task-1", "early"):
+        await backend.cancel_runner("echo.runner", known)
+
+    await backend.run_batch_runner(
+        "echo.runner",
+        replace(runner_context(), invocation_id="early"),
+        single_test_batch(task),
+    )
+    assert [ctx.cancel_requested for ctx in runner.contexts] == [False, True]

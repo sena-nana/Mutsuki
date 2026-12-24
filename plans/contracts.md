@@ -279,6 +279,39 @@ issue #5 的 SDK async/await 预期是语法层收敛，不是 Core 能力扩张
 完整生命周期语义。等待中的 parent task 若携带非 Cascade await 并被取消，Core 必须
 结构化失败，而不是假装完成 Detach / Shield。
 
+取消一个 task 只终止该 task 和它的 child：当前 wait link 指向的 child，以及经同一 parent 的
+await 提交、策略为 Cascade 且尚未结束的全部 child（例如 `call_batch` 的其余调用，也包括 parent
+已被唤醒、尚未再次运行时）。同一 running batch 的其他 entry 不受影响：
+
+- batch 中仍有未取消的 running entry 时，不得立即中断整个 invocation。被取消的 entry 在 batch
+  返回时进入 cancelled，其结果和派生输出一律丢弃，其余 entry 正常提交。
+- 被取消的 entry 超过 `cancel_grace_period` 仍未退出时，Host 隔离该 invocation，未取消的 entry
+  立即以 `host.runner.batch_interrupted` 失败，不得记为 cancelled，也不自动回到队列：Host 无法
+  确定它们是否已有副作用，且隔离后的 in-process runner 不再回到 Core。management handle 可以用
+  `has_let_go(task_id)` 表明该 entry 已结束或不会再开始，此时不隔离；默认视为仍在执行。
+- 进程内 management handle（`cancels_in_process`）会立即收到该 task id；`NativeRunner` 不再开始
+  该 entry，正在执行的 entry 可以从 cancellation probe 观察到取消。其他 Runner 在 batch 返回后、
+  再次被调度前收到 `Runner.cancel(task_id)`，只释放该 task 的 continuation；此前无法停止已经
+  交付的 entry，它可能仍会执行。
+- batch 的 running entry 全部取消后，按整个 invocation 取消，参数为 `invocation_id`。deadline、
+  worker health timeout 和 Abort 始终作用于整个 invocation；deadline 与 health timeout 取消的
+  task，其 child 同样级联取消，并通知持有这些 child 的 Runner，包括其他 running batch 中的。
+- 某个 child 因非 Cascade await 无法取消时，其余 child 照常取消并通知，命令返回该结构化失败。
+
+被隔离的 in-process runner instance 不再接受工作。某个 Runner 的全部 instance 都被隔离后，只有它能
+接受的 ready task 立即以 `host.runner.isolated` 失败并唤醒 parent；之后提交的 task，以及被唤醒的、
+continuation 由它持有的 waiting task，同样立即失败，不会一直停留在 ready。其他仍在服务的 Runner
+可以接受的 task 不受影响。重新装配该 Runner 的 reload 恢复服务，但须等隔离的调用返回：在此之前
+drain 会超时。
+
+被终止的 process runner 重建成功后继续服务，排队的 task 正常执行；重建失败时按上述隔离规则处理。
+
+completion batch 中 Core 拒绝的某个 entry 结果（例如派生 task id 重复）不影响其余 entry，命令仍返回
+第一个拒绝原因。该 entry 的 lease 没有过期时间时，task 以该原因失败；否则等 lease 过期后重试。
+
+因此 `Runner.cancel` 的参数是 `invocation_id`（释放该次调用的全部 task）或 `task_id`（只释放
+一个 task）；Runner 必须忽略不认识的 id。
+
 默认 HostRuntime 的 running cancel 分两段：public command 只暴露 `CancelTask(TaskId)`；
 host 内部先让 Core task 进入 cancelled，再记录 pending runner cancel。HostRuntime 可由
 `RunnerLimits.deadline_ticks` 为本次 runner invocation 生成 `deadline_tick`，并在后续

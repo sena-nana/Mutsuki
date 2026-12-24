@@ -154,6 +154,7 @@ fn route_completion_batch(
         }
     }
     let mut completed = 0;
+    let mut rejection = None;
     for (index, entry) in expected_entries.iter().enumerate() {
         let Some(lease) = leases_by_task.get(entry.task_id.as_str()) else {
             return super::failure_reporting::fail_runner_dispatches(
@@ -170,9 +171,23 @@ fn route_completion_batch(
             )?;
             continue;
         };
-        completed += route_entry_completion(runtime, descriptor, lease, completion)?;
+        match route_entry_completion(runtime, descriptor, lease, completion) {
+            Ok(count) => completed += count,
+            // A result that Core refuses says nothing about the rest of the batch.
+            Err(failure) => {
+                // Its own task is tried again when the lease expires, if it ever does.
+                if lease.expires_at_step.is_none() {
+                    completed += super::failure_reporting::fail_runner_dispatch(
+                        runtime,
+                        lease,
+                        failure.error().clone(),
+                    )?;
+                }
+                rejection.get_or_insert(failure);
+            }
+        }
     }
-    Ok(completed)
+    rejection.map_or(Ok(completed), Err)
 }
 
 fn route_entry_completion(
@@ -205,7 +220,11 @@ fn route_entry_completion(
     }
     match runtime.route_result(descriptor, lease, result) {
         Ok(count) => Ok(count),
-        Err(failure) if is_stale_completion_conflict(failure.error()) => {
+        // The history may have dropped the task if it ended before its batch.
+        Err(failure)
+            if is_stale_completion_conflict(failure.error())
+                || runtime.tasks.get(&lease.task_id).is_none() =>
+        {
             runtime.tasks.record_stale_result_rejection();
             super::failure_reporting::record_rejected_runner_result(
                 runtime,

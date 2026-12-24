@@ -450,6 +450,8 @@ pub(super) fn schedule_ready_at(
                         isolation: isolation.clone(),
                         management: management.clone(),
                         async_handle: Some(async_handle.clone()),
+                        release_on_return: false,
+                        is_interrupted: false,
                     },
                 );
             }
@@ -507,6 +509,8 @@ pub(super) fn schedule_ready_at(
                     isolation: isolation.clone(),
                     management: management.clone(),
                     async_handle: None,
+                    release_on_return: false,
+                    is_interrupted: false,
                 },
             );
         }
@@ -548,6 +552,8 @@ mod tests {
             isolation: RunnerIsolation::Cooperative,
             management: None,
             async_handle: None,
+            release_on_return: false,
+            is_interrupted: false,
         }
     }
 

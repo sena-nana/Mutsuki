@@ -442,6 +442,44 @@ fn task_await_runner_adapter_submits_independent_calls_as_one_batch() {
 }
 
 #[test]
+fn cancel_drops_the_future_of_one_task_or_of_a_whole_invocation() {
+    let held = Arc::new(());
+    let kept = held.clone();
+    let mut adapter = TaskAwaitRunnerAdapter::new(
+        async_descriptor(),
+        Arc::new(ManualClient {
+            outcomes: Mutex::new(HashMap::new()),
+        }),
+        Box::new(move |ctx, task| {
+            let kept = kept.clone();
+            Box::pin(async move {
+                ctx.call::<ChildWork>(json!({})).await?;
+                drop(kept);
+                Ok(RunnerResult::completed(task.task_id))
+            })
+        }),
+    );
+    let futures = || Arc::strong_count(&held) - 2;
+    for (invocation, task) in [
+        ("batch-1", "a"),
+        ("batch-1", "b"),
+        ("batch-1", "c"),
+        ("batch-2", "d"),
+    ] {
+        let ctx = RunnerContext::new(1, 1, "executor:test", Some("lease:test"), invocation);
+        adapter
+            .run_one_for_test(ctx, Task::new(task, "parent.work", json!({})))
+            .unwrap();
+    }
+    assert_eq!(futures(), 4);
+
+    adapter.cancel("a").unwrap();
+    assert_eq!(futures(), 3);
+    adapter.cancel("batch-1").unwrap();
+    assert_eq!(futures(), 1);
+}
+
+#[test]
 fn task_await_runner_adapter_cancel_removes_invocation_by_invocation_id() {
     let client = Arc::new(ManualClient {
         outcomes: Mutex::new(HashMap::new()),

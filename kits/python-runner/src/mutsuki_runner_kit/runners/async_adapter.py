@@ -206,7 +206,6 @@ class TaskAwaitRunnerAdapter:
         self._factory = factory
         self._allow_self_call = allow_self_call
         self._invocations: dict[str, _Invocation] = {}
-        self._invocation_tasks: dict[str, str] = {}
 
     @property
     def descriptor(self) -> RunnerDescriptor:
@@ -228,7 +227,7 @@ class TaskAwaitRunnerAdapter:
             )
             invocation = _Invocation(self._factory(runner_ctx, task).__await__())
             self._invocations[task.task_id] = invocation
-        self._track_invocation(task.task_id, ctx.invocation_id)
+        invocation.invocation_id = ctx.invocation_id
 
         outcome: TaskOutcome | None = None
         if invocation.pending is not None:
@@ -239,7 +238,7 @@ class TaskAwaitRunnerAdapter:
         try:
             yielded = invocation.iterator.send(outcome)
         except StopIteration as stop:
-            self._remove_invocation(task.task_id)
+            self._invocations.pop(task.task_id, None)
             result = stop.value
             if not isinstance(result, RunnerResult):
                 raise RunnerInvokeError(
@@ -254,7 +253,7 @@ class TaskAwaitRunnerAdapter:
 
         if not isinstance(yielded, PendingCall):
             invocation.iterator.close()
-            self._remove_invocation(task.task_id)
+            self._invocations.pop(task.task_id, None)
             raise RunnerInvokeError(
                 RuntimeError(
                     code="runner.awaitable_unsupported",
@@ -269,34 +268,28 @@ class TaskAwaitRunnerAdapter:
     async def run_batch(self, ctx: RunnerContext, batch: WorkBatch) -> CompletionBatch:
         return await ScalarBatchAdapter(self).run_batch(ctx, batch)
 
-    async def cancel(self, invocation_id: str) -> None:
-        task_id = self._invocation_tasks.get(invocation_id)
-        if task_id is not None:
-            self._remove_invocation(task_id)
+    async def cancel(self, invocation_id: str) -> bool:
+        """Drop the coroutine of one task, given its id, or of every task of an invocation."""
+        if self._invocations.pop(invocation_id, None) is not None:
+            return True
+        before = len(self._invocations)
+        self._invocations = {
+            task_id: invocation
+            for task_id, invocation in self._invocations.items()
+            if invocation.invocation_id != invocation_id
+        }
+        return len(self._invocations) < before
 
     async def dispose(self) -> None:
         self._invocations.clear()
-        self._invocation_tasks.clear()
-
-    def _track_invocation(self, task_id: str, invocation_id: str) -> None:
-        if not invocation_id:
-            return
-        self._invocation_tasks[invocation_id] = task_id
-
-    def _remove_invocation(self, task_id: str) -> None:
-        if self._invocations.pop(task_id, None) is None:
-            return
-        self._invocation_tasks = {
-            invocation_id: known_task_id
-            for invocation_id, known_task_id in self._invocation_tasks.items()
-            if known_task_id != task_id
-        }
 
 
 class _Invocation:
     def __init__(self, iterator: Generator[Any, TaskOutcome | None, RunnerResult]) -> None:
         self.iterator = iterator
         self.pending: PendingCall | None = None
+        # The host invocation that ran this task last. A batch shares one among its tasks.
+        self.invocation_id = ""
 
 
 def _waiting_result(task_id: str, pending: PendingCall) -> RunnerResult:

@@ -53,11 +53,12 @@ impl CoreRuntime {
             &values,
             &resources,
         )?;
-        let awaited_batch = task_await.is_some().then(|| {
-            tasks
+        let awaited_batch = task_await.as_ref().map(|task_await| {
+            let children = tasks
                 .iter()
                 .map(|task| task.task_id.clone())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (children, task_await.cancel_policy.clone())
         });
         self.route_result_outputs(
             runner,
@@ -71,8 +72,9 @@ impl CoreRuntime {
                 resources,
             },
         )?;
-        if let Some(children) = awaited_batch {
-            self.tasks.retain_for_parent(&task_id, children);
+        if let Some((children, cancel_policy)) = awaited_batch {
+            self.tasks
+                .retain_for_parent(&task_id, children, &cancel_policy);
         }
         self.commit_result_status(runner, lease, task_id, status, task_await, output)
     }

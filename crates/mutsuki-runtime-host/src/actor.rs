@@ -18,7 +18,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
-use mutsuki_runtime_contracts::{AsyncInvocation, RunnerId, TaskId};
+use mutsuki_runtime_contracts::{AsyncInvocation, TaskId};
 use mutsuki_runtime_core::{CoreRuntime, RunnerLoopReport, RuntimeResult, TaskRecord};
 use mutsuki_runtime_sdk::{HostTaskFailureSummary, HostTaskSnapshot, ResourceProviderExecution};
 
@@ -29,7 +29,7 @@ use crate::management::ManagementExecutor;
 use crate::resource_router;
 use crate::worker::WorkerPools;
 
-use self::cancellation::{queue_management_retry, request_running_cancel};
+use self::cancellation::{CancelDelivery, PendingCancels, queue_management_retry};
 
 /// Owns actor state and orchestrates the focused mailbox, scheduling, supervision,
 /// and lifecycle modules without moving runtime facts out of `CoreRuntime`.
@@ -42,7 +42,7 @@ struct CoreActor {
     pools: WorkerPools,
     management: ManagementExecutor,
     completion_hub: Arc<TaskCompletionHub>,
-    pending_cancels: BTreeMap<RunnerId, Vec<String>>,
+    pending_cancels: PendingCancels,
     running_batches_by_task: BTreeMap<TaskId, RunningBatch>,
     draining_invocations: BTreeMap<String, DrainingInvocation>,
     driver: DriverState,
@@ -187,7 +187,7 @@ impl CoreActor {
         {
             self.config.actor_metrics.record_scheduler_failure();
         }
-        self.supervise();
+        self.supervise_and_schedule();
         self.publish_terminal_changes();
         self.publish_task_changes();
         resolve_pending_task_waits(&self.core, &mut self.pending_task_waits, false);
@@ -196,7 +196,7 @@ impl CoreActor {
 
     #[inline(always)]
     fn handle_message(&mut self, message: CoreActorMsg) -> bool {
-        self.supervise();
+        self.supervise_and_schedule();
         let Some(message) = self.defer_resource_message(message) else {
             return false;
         };
@@ -311,6 +311,18 @@ impl CoreActor {
                     && let Some(pool) = self.pools.get_mut(&exited.execution_class)
                 {
                     let _ = pool.replace_exited_worker(&exited.worker_id);
+                    // Work may have waited for the pool to have a free worker again.
+                    if self.config.event_driven
+                        && schedule_ready(
+                            &mut self.core,
+                            &self.config,
+                            &mut self.pools,
+                            &mut self.running_batches_by_task,
+                        )
+                        .is_err()
+                    {
+                        self.config.actor_metrics.record_scheduler_failure();
+                    }
                 }
                 false
             }
@@ -348,6 +360,26 @@ impl CoreActor {
         shutdown
     }
 
+    #[inline(always)]
+    fn supervise_and_schedule(&mut self) {
+        let revision = self.core.tasks().revision();
+        self.supervise();
+        // Who waited for a task that ended here can go on.
+        if self.config.event_driven
+            && self.core.tasks().revision() != revision
+            && schedule_ready(
+                &mut self.core,
+                &self.config,
+                &mut self.pools,
+                &mut self.running_batches_by_task,
+            )
+            .is_err()
+        {
+            self.config.actor_metrics.record_scheduler_failure();
+        }
+    }
+
+    /// Starts no work, so that a reload can drain what runs.
     #[inline(always)]
     fn supervise(&mut self) {
         supervise_running_invocations(
@@ -451,15 +483,21 @@ fn handle_command(
             prepared,
             drain_timeout,
         } => {
-            let decision = reload_runtime(prepared, drain_timeout, actor)?;
-            if actor.config.event_driven {
+            let decision = reload_runtime(prepared, drain_timeout, actor);
+            // Nothing was started during the drain, also if the old generation goes on.
+            let scheduled = if actor.config.event_driven {
                 schedule_ready(
                     &mut actor.core,
                     &actor.config,
                     &mut actor.pools,
                     &mut actor.running_batches_by_task,
-                )?;
-            }
+                )
+                .map(drop)
+            } else {
+                Ok(())
+            };
+            let decision = decision?;
+            scheduled?;
             return Ok((HostRuntimeReply::Reloaded(decision), false));
         }
         command => command,
@@ -496,72 +534,31 @@ fn handle_command(
             unreachable!("drive commands are handled before state borrowing")
         }
         HostRuntimeCommand::CancelTask(handle) => {
-            let cancellation_targets = core.task_cancellation_targets(&handle);
-            let running_invocations = cancellation_targets
-                .iter()
-                .filter_map(|(task_id, _runner_id)| {
-                    running_batches_by_task
-                        .get(task_id)
-                        .map(|task| task.invocation_id.clone())
-                })
-                .collect::<BTreeSet<_>>();
-            let co_batch_handles = running_batches_by_task
-                .values()
-                .filter(|task| running_invocations.contains(&task.invocation_id))
-                .map(|task| (task.handle.task_id.clone(), task.handle.clone()))
-                .collect::<BTreeMap<_, _>>();
-            core.cancel_task_handle(&handle)?;
-            for co_batch_handle in co_batch_handles.values() {
-                if co_batch_handle.task_id != handle.task_id {
-                    core.cancel_task_handle(co_batch_handle)?;
-                }
+            let cancelled = CancelDelivery {
+                config,
+                management,
+                running_batches_by_task,
+                pending_cancels,
             }
-            for invocation_id in running_invocations {
-                if cancel_async_invocation(&invocation_id, config, running_batches_by_task) {
-                    continue;
-                }
-                request_running_cancel(
-                    &invocation_id,
-                    management,
-                    running_batches_by_task,
-                    pending_cancels,
-                );
+            .cancel_tasks(core, [&handle]);
+            if config.event_driven {
+                // Who waited for one of them can go on, also if another could not be cancelled.
+                schedule_ready(core, config, pools, running_batches_by_task)?;
             }
-            for (task_id, runner_id) in cancellation_targets {
-                let task_id = TaskId::from(task_id);
-                let runner_id = RunnerId::from(runner_id);
-                if !running_batches_by_task.contains_key(&task_id)
-                    && core
-                        .cancel_runner_invocation(runner_id.as_str(), task_id.as_str())
-                        .is_err()
-                {
-                    let pending = pending_cancels.entry(runner_id).or_default();
-                    if !pending.contains(&task_id.to_string()) {
-                        pending.push(task_id.into_string());
-                    }
-                }
-            }
+            cancelled?;
             Ok((HostRuntimeReply::TaskCancelled(handle), false))
         }
         HostRuntimeCommand::BeginDrain => {
             Ok((HostRuntimeReply::DrainStarted(core.begin_drain()?), false))
         }
         HostRuntimeCommand::Abort { reason } => {
-            let running_invocations: BTreeSet<_> = running_batches_by_task
-                .values()
-                .map(|task| task.invocation_id.clone())
-                .collect();
-            for invocation_id in running_invocations {
-                if cancel_async_invocation(&invocation_id, config, running_batches_by_task) {
-                    continue;
-                }
-                request_running_cancel(
-                    &invocation_id,
-                    management,
-                    running_batches_by_task,
-                    pending_cancels,
-                );
+            CancelDelivery {
+                config,
+                management,
+                running_batches_by_task,
+                pending_cancels,
             }
+            .cancel_all();
             let cancelled_tasks = core.abort(reason)?;
             Ok((HostRuntimeReply::RuntimeAborted { cancelled_tasks }, false))
         }
@@ -701,7 +698,7 @@ fn drain_worker_completions(
     max_messages: usize,
 ) -> bool {
     for _ in 0..max_messages {
-        actor.supervise();
+        actor.supervise_and_schedule();
         if let Some(message) = actor.next_resource_message() {
             if actor.handle_message(message) {
                 return true;

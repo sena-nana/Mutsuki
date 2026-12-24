@@ -33,13 +33,7 @@ impl CoreRuntime {
             {
                 targets.push((task_id.clone(), runner_id.clone()));
             }
-            pending.extend(
-                self.tasks
-                    .awaits_for_parent(&task_id)
-                    .into_iter()
-                    .filter(|task_await| task_await.cancel_policy == CancelPolicy::Cascade)
-                    .map(|task_await| task_await.child.task_id),
-            );
+            pending.extend(self.tasks.cascade_children(&task_id));
         }
         targets.sort();
         targets
@@ -264,8 +258,9 @@ impl CoreRuntime {
 
     pub(crate) fn cancel_task_by_id(&mut self, task_id: impl AsRef<str>) -> RuntimeResult<()> {
         let task_id = task_id.as_ref();
-        let awaits = self.tasks.awaits_for_parent(task_id);
-        if awaits
+        if self
+            .tasks
+            .awaits_for_parent(task_id)
             .iter()
             .any(|task_await| task_await.cancel_policy != CancelPolicy::Cascade)
         {
@@ -275,15 +270,18 @@ impl CoreRuntime {
                 format!("task.cancel.{task_id}"),
             ));
         }
+        let children = self.tasks.cascade_children(task_id);
         let finalized = self
             .tasks
             .request_cancel_by_core(task_id, self.current_step, None)?;
         if finalized {
             self.record_task_terminal_event(task_id, "task.cancelled", None);
         }
-        for task_await in awaits {
-            if matches!(
-                self.task_status(&task_await.child.task_id),
+        let mut result = Ok(());
+        for child in children {
+            // Cancelling one child can already have ended or marked the next.
+            let unfinished = matches!(
+                self.task_status(&child),
                 Some(
                     TaskStatus::Created
                         | TaskStatus::Ready
@@ -291,14 +289,19 @@ impl CoreRuntime {
                         | TaskStatus::Waiting
                         | TaskStatus::Blocked
                 )
-            ) {
-                self.cancel_task_by_id(&task_await.child.task_id)?;
+            );
+            if unfinished && !self.tasks.cancellation_requested(&child) {
+                // One that cannot be cancelled does not save the others.
+                let cancelled = self.cancel_task_by_id(&child);
+                if result.is_ok() {
+                    result = cancelled;
+                }
             }
         }
         if finalized {
             self.wake_tasks_waiting_on(task_id)?;
         }
-        Ok(())
+        result
     }
 
     pub fn cancel_task_handle(&mut self, handle: &TaskHandle) -> RuntimeResult<()> {

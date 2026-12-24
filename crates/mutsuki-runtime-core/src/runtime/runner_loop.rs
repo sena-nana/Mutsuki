@@ -53,6 +53,7 @@ impl CoreRuntime {
         self.wake_due_tasks();
         let mut loop_report = empty_runner_loop_report();
         loop_report.completed_tasks += self.reject_stale_ready_tasks()?;
+        loop_report.completed_tasks += self.reject_tasks_of_retired_runners()?;
         let descriptors = self.registry.descriptor_snapshot();
         for descriptor in descriptors.iter() {
             if !dispatch_selection::runner_can_dispatch(descriptor) {
@@ -125,6 +126,7 @@ impl CoreRuntime {
         self.wake_due_tasks();
         let mut loop_report = empty_runner_loop_report();
         loop_report.completed_tasks += self.reject_stale_ready_tasks()?;
+        loop_report.completed_tasks += self.reject_tasks_of_retired_runners()?;
         let mut dispatches = Vec::new();
         let descriptors = self.registry.descriptor_snapshot();
         for descriptor in descriptors.iter() {

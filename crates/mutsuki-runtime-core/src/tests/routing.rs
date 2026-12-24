@@ -759,6 +759,48 @@ fn duplicate_derived_task_id_is_rejected_without_overwriting_existing_task() {
 }
 
 #[test]
+fn rejected_result_does_not_hold_up_the_rest_of_its_batch() {
+    let mut worker = runner_descriptor("worker", "sim.work", RunnerPurity::Pure);
+    worker.batch.max_batch_entries = 4;
+    let plan = load_plan(vec![worker.clone()], Vec::new());
+    let runners: Vec<Box<dyn Runner>> = runners_with_kernel!(boxed_runner!(worker, |task| {
+        let mut result = RunnerResult::completed(task.task_id.clone());
+        if task.task_id == "bad" {
+            result
+                .tasks
+                .push(Task::new("existing", "child.work", json!({})));
+        }
+        result
+    }));
+    let mut runtime = CoreRuntime::boot(plan, runners).unwrap();
+    for (id, protocol) in [
+        ("existing", "child.work"),
+        ("bad", "sim.work"),
+        ("good", "sim.work"),
+    ] {
+        runtime
+            .enqueue_task(Task::new(id, protocol, json!({})))
+            .unwrap();
+    }
+    // A Host hands out leases that do not expire.
+    let (_, mut dispatches) = runtime
+        .claim_ready_dispatches(
+            |_, _, _, _| Ok(ScheduleDecision::new("test", 2, "test")),
+            None,
+        )
+        .unwrap();
+    assert_eq!(dispatches[0].task_leases.len(), 2);
+
+    let error = runtime
+        .complete_runner_dispatch(super::lifecycle::execute_dispatch(dispatches.remove(0)))
+        .unwrap_err();
+
+    assert_eq!(error.error().code, ERR_TASK_DUPLICATE);
+    assert_eq!(runtime.task_status("bad"), Some(TaskStatus::Failed));
+    assert_eq!(runtime.task_status("good"), Some(TaskStatus::Completed));
+}
+
+#[test]
 fn duplicate_output_task_id_rejects_result_before_partial_routing() {
     let worker = runner_descriptor("worker", "sim.work", RunnerPurity::Pure);
     let plan = load_plan(vec![worker.clone()], Vec::new());
@@ -1064,6 +1106,35 @@ fn run_only(runtime: &mut CoreRuntime, runner_id: &str) {
             .complete_runner_dispatch(super::lifecycle::execute_dispatch(dispatch))
             .unwrap();
     }
+}
+
+#[test]
+fn cancelling_a_parent_ends_its_whole_batch_whatever_the_wait_link_names() {
+    let mut runtime = batch_parent_runtime(TaskHistoryRetention::new(16, 16));
+    for parent in ["parent", "other"] {
+        runtime
+            .enqueue_task(Task::new(parent, "parent.work", json!({})))
+            .unwrap();
+        run_only(&mut runtime, "parent.runner");
+    }
+    // The awaited call ends: the parent is ready again and has no wait link any more.
+    runtime.expire_task("parent:call:1", "test").unwrap();
+    assert_eq!(runtime.task_status("parent"), Some(TaskStatus::Ready));
+
+    runtime.cancel_task_by_id("parent").unwrap();
+
+    assert_eq!(
+        call_statuses(&runtime, "parent"),
+        vec![
+            Some(TaskStatus::Expired),
+            Some(TaskStatus::Cancelled),
+            Some(TaskStatus::Cancelled)
+        ]
+    );
+    assert_eq!(
+        call_statuses(&runtime, "other"),
+        vec![Some(TaskStatus::Ready); 3]
+    );
 }
 
 #[test]

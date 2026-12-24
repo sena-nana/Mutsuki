@@ -143,6 +143,32 @@ async def test_task_await_runner_adapter_cancel_removes_invocation_by_invocation
 
 
 @pytest.mark.asyncio
+async def test_cancel_drops_the_coroutine_of_one_task_or_of_a_whole_invocation() -> None:
+    suspended: set[str] = set()
+
+    async def run(ctx: AsyncRunnerContext, task: Task) -> RunnerResult:
+        suspended.add(task.task_id)
+        try:
+            await ctx.call_raw("child.work", {})
+        finally:
+            suspended.discard(task.task_id)
+        return RunnerResult.completed(task.task_id)
+
+    adapter = TaskAwaitRunnerAdapter(async_descriptor(), ManualClient(), run)
+    for invocation, task_id in (("one", "a"), ("one", "b"), ("one", "c"), ("two", "d")):
+        await adapter.run_one(
+            replace(async_runner_context(), invocation_id=invocation),
+            Task.new(task_id, "parent.work"),
+        )
+    assert suspended == {"a", "b", "c", "d"}
+
+    await adapter.cancel("a")
+    assert suspended == {"b", "c", "d"}
+    await adapter.cancel("one")
+    assert suspended == {"d"}
+
+
+@pytest.mark.asyncio
 async def test_task_await_runner_adapter_emits_targeted_child_task_descriptor() -> None:
     client = ManualClient()
 

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mutsuki_runtime_contracts::{
     AsyncInvocationHandle, BatchId, ExecutionClass, RunnerId, TaskHandle, TaskId, TaskStatus,
@@ -20,7 +20,10 @@ use crate::management::ManagementExecutor;
 use crate::resource_router;
 use crate::worker::{WorkerPools, WorkerStarted};
 
-use super::cancellation::request_running_cancel;
+use super::cancellation::{
+    CancelDelivery, PendingCancels, cancel_in_core, is_wanted, queue_pending_cancel,
+};
+
 #[derive(Clone)]
 /// Actor bookkeeping for one task entry in an active batch. The task and lease
 /// authority remains in `CoreRuntime`.
@@ -38,6 +41,10 @@ pub(super) struct RunningBatch {
     pub(super) isolation: RunnerIsolation,
     pub(super) management: Option<Arc<dyn RunnerManagementHandle>>,
     pub(super) async_handle: Option<AsyncInvocationHandle>,
+    /// Cancelled alone in a batch that goes on; its runner still has to let go of it.
+    pub(super) release_on_return: bool,
+    /// The runner was told to end the whole invocation.
+    pub(super) is_interrupted: bool,
 }
 
 /// Invocation isolated from new work until its late completion is disposed or
@@ -47,10 +54,7 @@ pub(super) struct DrainingInvocation {
     pub(super) recover_after_termination: bool,
 }
 
-fn apply_pending_cancels(
-    completion: &mut RunnerCompletion,
-    pending_cancels: &mut BTreeMap<mutsuki_runtime_contracts::RunnerId, Vec<String>>,
-) {
+fn apply_pending_cancels(completion: &mut RunnerCompletion, pending_cancels: &mut PendingCancels) {
     let Some(runner) = completion.runner.as_mut() else {
         return;
     };
@@ -63,13 +67,32 @@ fn apply_pending_cancels(
     }
 }
 
+/// Lets the returning runner drop what it kept for entries cancelled while the rest of their
+/// batch went on.
+fn release_cancelled_entries(
+    completion: &mut RunnerCompletion,
+    running_batches_by_task: &BTreeMap<TaskId, RunningBatch>,
+) {
+    let Some(runner) = completion.runner.as_mut() else {
+        return;
+    };
+    for lease in &completion.task_leases {
+        if running_batches_by_task
+            .get(&lease.task_id)
+            .is_some_and(|entry| entry.batch_id == completion.batch_id && entry.release_on_return)
+        {
+            let _ = runner.cancel(lease.task_id.as_str());
+        }
+    }
+}
+
 fn remove_pending_cancel(
-    pending_cancels: &mut BTreeMap<mutsuki_runtime_contracts::RunnerId, Vec<String>>,
+    pending_cancels: &mut PendingCancels,
     runner_id: &mutsuki_runtime_contracts::RunnerId,
     invocation_id: &str,
 ) {
     let remove_runner = if let Some(invocation_ids) = pending_cancels.get_mut(runner_id) {
-        invocation_ids.retain(|item| item != invocation_id);
+        invocation_ids.remove(invocation_id);
         invocation_ids.is_empty()
     } else {
         false
@@ -84,7 +107,7 @@ fn remove_pending_cancel(
 pub(super) fn handle_worker_completion(
     mut completion: RunnerCompletion,
     core: &mut CoreRuntime,
-    pending_cancels: &mut BTreeMap<mutsuki_runtime_contracts::RunnerId, Vec<String>>,
+    pending_cancels: &mut PendingCancels,
     running_batches_by_task: &mut BTreeMap<TaskId, RunningBatch>,
     draining_invocations: &mut BTreeMap<String, DrainingInvocation>,
 ) -> RuntimeResult<RunnerLoopReport> {
@@ -92,19 +115,25 @@ pub(super) fn handle_worker_completion(
     if let Some(draining) = draining_invocations.remove(&invocation_id) {
         remove_pending_cancel(pending_cancels, &draining.runner_id, &invocation_id);
         if draining.recover_after_termination {
-            let runner = completion.runner.as_mut().ok_or_else(|| {
-                host_failure(
-                    "host.runner.hard_timeout",
-                    "async handler cannot use hard-process recovery",
-                )
-            })?;
-            runner.recover_after_hard_termination()?;
-            completion.result = Err(host_failure(
-                "host.runner.hard_timeout",
-                format!("runner {} was terminated and recovered", draining.runner_id),
-            ));
+            let detail = match completion.runner.as_mut() {
+                Some(runner) => match runner.recover_after_hard_termination() {
+                    Ok(()) => format!("runner {} was terminated and recovered", draining.runner_id),
+                    Err(error) => {
+                        completion.runner = None;
+                        let _ = core.retire_runner_instance(
+                            draining.runner_id.clone(),
+                            error.error().clone(),
+                        );
+                        format!("runner {} was terminated: {error}", draining.runner_id)
+                    }
+                },
+                None => "async handler cannot use hard-process recovery".into(),
+            };
+            completion.result = Err(host_failure("host.runner.hard_timeout", detail));
+            remove_running_batch_entries(&completion, running_batches_by_task);
             return core.complete_runner_dispatch(completion);
         }
+        apply_pending_cancels(&mut completion, pending_cancels);
         if let Some(mut runner) = completion.runner.take() {
             let _ = runner.cancel(&invocation_id);
             if let Some(management) = runner.management_handle() {
@@ -118,6 +147,7 @@ pub(super) fn handle_worker_completion(
     }
 
     apply_pending_cancels(&mut completion, pending_cancels);
+    release_cancelled_entries(&mut completion, running_batches_by_task);
     remove_running_batch_entries(&completion, running_batches_by_task);
     core.complete_runner_dispatch(completion)
 }
@@ -125,7 +155,7 @@ pub(super) fn handle_worker_completion(
 pub(super) fn handle_async_event(
     event: AsyncExecutorEvent,
     core: &mut CoreRuntime,
-    pending_cancels: &mut BTreeMap<mutsuki_runtime_contracts::RunnerId, Vec<String>>,
+    pending_cancels: &mut PendingCancels,
     running_batches_by_task: &mut BTreeMap<TaskId, RunningBatch>,
     draining_invocations: &mut BTreeMap<String, DrainingInvocation>,
     offloaded_resource_replies: &mut BTreeMap<
@@ -256,135 +286,167 @@ pub(super) fn supervise_running_invocations(
     config: &HostRuntimeConfig,
     pools: &mut WorkerPools,
     management: &ManagementExecutor,
-    pending_cancels: &mut BTreeMap<mutsuki_runtime_contracts::RunnerId, Vec<String>>,
+    pending_cancels: &mut PendingCancels,
     running_batches_by_task: &mut BTreeMap<TaskId, RunningBatch>,
     draining_invocations: &mut BTreeMap<String, DrainingInvocation>,
 ) {
-    cancel_expired_tick_deadlines(
-        core,
+    let mut delivery = CancelDelivery {
         config,
         management,
-        pending_cancels,
         running_batches_by_task,
-    );
+        pending_cancels,
+    };
+    cancel_expired_tick_deadlines(core, &mut delivery);
     let now = Instant::now();
-    let expired: Vec<_> = running_batches_by_task
-        .values()
-        .filter(|task| {
-            (task.async_handle.is_none()
+    let is_over = |since: Option<Instant>, limit: Option<Duration>| {
+        since
+            .zip(limit)
+            .is_some_and(|(since, limit)| now.duration_since(since) >= limit)
+    };
+    let mut expired: BTreeMap<String, Overrun> = BTreeMap::new();
+    for (task_id, task) in delivery.running_batches_by_task.iter_mut() {
+        let has_ignored_cancel = is_over(task.cancel_requested_at, config.cancel_grace_period);
+        let overrun = if is_over(task.worker_started_at, config.worker_health_timeout)
+            || (task.async_handle.is_none()
                 && task
                     .wall_clock_deadline_at
                     .is_some_and(|deadline| now >= deadline))
-                || task.cancel_requested_at.is_some_and(|cancelled_at| {
-                    config
-                        .cancel_grace_period
-                        .is_some_and(|grace| now.duration_since(cancelled_at) >= grace)
-                })
-                || task.worker_started_at.is_some_and(|started_at| {
-                    config
-                        .worker_health_timeout
-                        .is_some_and(|timeout| now.duration_since(started_at) >= timeout)
-                })
-        })
-        .map(|task| task.invocation_id.clone())
-        .collect();
-    for invocation_id in expired {
+        {
+            Overrun::Invocation
+        } else if has_ignored_cancel {
+            let has_let_go = task
+                .management
+                .as_ref()
+                .is_some_and(|handle| handle.has_let_go(task_id.as_str()));
+            if has_let_go {
+                // It is over or will not begin. The others may take their time.
+                task.cancel_requested_at = None;
+                continue;
+            }
+            Overrun::CancelledEntry
+        } else {
+            continue;
+        };
+        let known = expired.entry(task.invocation_id.clone()).or_insert(overrun);
+        *known = (*known).max(overrun);
+    }
+    for (invocation_id, overrun) in expired {
         isolate_invocation(
             &invocation_id,
+            overrun,
             core,
-            config,
             pools,
-            pending_cancels,
-            running_batches_by_task,
+            &mut delivery,
             draining_invocations,
         );
     }
 }
 
-fn cancel_expired_tick_deadlines(
-    core: &mut CoreRuntime,
-    config: &HostRuntimeConfig,
-    management: &ManagementExecutor,
-    pending_cancels: &mut BTreeMap<mutsuki_runtime_contracts::RunnerId, Vec<String>>,
-    running_batches_by_task: &mut BTreeMap<TaskId, RunningBatch>,
-) {
+/// Why an invocation is given up on.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Overrun {
+    /// A cancelled entry went on past the grace period and holds up the rest of its batch.
+    CancelledEntry,
+    /// All of it ran past a deadline.
+    Invocation,
+}
+
+fn cancel_expired_tick_deadlines(core: &mut CoreRuntime, delivery: &mut CancelDelivery<'_>) {
     let current_step = core.current_step();
-    let expired: Vec<_> = running_batches_by_task
+    let expired: Vec<_> = delivery
+        .running_batches_by_task
         .iter()
-        .filter(|&(_task_id, task)| {
+        .filter(|(task_id, task)| {
             task.deadline_tick
                 .is_some_and(|deadline_tick| current_step >= deadline_tick)
+                && is_wanted(core, task_id)
         })
-        .map(|(task_id, _task)| task_id.clone())
+        .map(|(_, task)| task.handle.clone())
         .collect();
-    for task_id in expired {
-        let Some(task) = running_batches_by_task.get(&task_id).cloned() else {
-            continue;
-        };
-        if task_status(core, &task_id) == Some(TaskStatus::Running) {
-            let _ = core.cancel_task_handle(&task.handle);
-            if !cancel_async_invocation(&task.invocation_id, config, running_batches_by_task) {
-                request_running_cancel(
-                    &task.invocation_id,
-                    management,
-                    running_batches_by_task,
-                    pending_cancels,
-                );
-            }
-        }
+    if !expired.is_empty() {
+        let _ = delivery.cancel_tasks(core, &expired);
     }
 }
 
+/// Gives up on an invocation: its tasks and their children end, and its worker takes no more
+/// work.
 fn isolate_invocation(
     invocation_id: &str,
+    overrun: Overrun,
     core: &mut CoreRuntime,
-    config: &HostRuntimeConfig,
     pools: &mut WorkerPools,
-    pending_cancels: &mut BTreeMap<mutsuki_runtime_contracts::RunnerId, Vec<String>>,
-    running_batches_by_task: &mut BTreeMap<TaskId, RunningBatch>,
+    delivery: &mut CancelDelivery<'_>,
     draining_invocations: &mut BTreeMap<String, DrainingInvocation>,
 ) {
-    if draining_invocations.contains_key(invocation_id) {
-        return;
-    }
-    let task_ids: Vec<_> = running_batches_by_task
+    let entries: Vec<_> = delivery
+        .running_batches_by_task
         .iter()
-        .filter(|&(_task_id, task)| task.invocation_id == invocation_id)
-        .map(|(task_id, _task)| task_id.clone())
+        .filter(|(_, task)| task.invocation_id == invocation_id)
+        .map(|(task_id, _)| task_id.clone())
         .collect();
-    let Some(first_task) = task_ids
+    let Some(first_task) = entries
         .first()
-        .and_then(|task_id| running_batches_by_task.get(task_id))
+        .and_then(|task_id| delivery.running_batches_by_task.get(task_id))
         .cloned()
     else {
         return;
     };
-    if first_task.async_handle.is_some() {
-        for task_id in &task_ids {
-            if let Some(task) = running_batches_by_task.get(task_id)
-                && task_status(core, task_id) == Some(TaskStatus::Running)
-            {
-                let _ = core.cancel_task_handle(&task.handle);
+    if !draining_invocations.contains_key(invocation_id) {
+        let wanted: Vec<_> = entries
+            .iter()
+            .filter(|task_id| is_wanted(core, task_id))
+            .map(|task_id| delivery.running_batches_by_task[task_id].handle.clone())
+            .collect();
+        match overrun {
+            Overrun::Invocation => {
+                let (mut targets, _) = cancel_in_core(core, &wanted);
+                targets.retain(|task_id, _| entries.binary_search(task_id).is_err());
+                delivery.deliver(core, targets);
             }
+            Overrun::CancelledEntry => fail_interrupted_entries(core, &first_task, &wanted),
         }
-        let _ = cancel_async_invocation(invocation_id, config, running_batches_by_task);
+        if matches!(first_task.isolation, RunnerIsolation::Cooperative) {
+            // The runner must not begin what is reported as ended.
+            delivery.cancel_invocations(BTreeMap::from([(
+                invocation_id.to_string(),
+                entries.clone(),
+            )]));
+        }
+    }
+    for task_id in &entries {
+        if let Some(task) = delivery.running_batches_by_task.get_mut(task_id) {
+            // Nothing is left to wait for until the runner returns.
+            task.wall_clock_deadline_at = None;
+            task.cancel_requested_at = None;
+            task.worker_started_at = None;
+        }
+    }
+    if first_task.async_handle.is_some() || draining_invocations.contains_key(invocation_id) {
         return;
     }
-    for task_id in &task_ids {
-        if let Some(task) = running_batches_by_task.get(task_id)
-            && task_status(core, task_id) == Some(TaskStatus::Running)
-        {
-            let _ = core.cancel_task_handle(&task.handle);
-        }
-    }
-    pending_cancels
-        .entry(first_task.runner_id.clone())
-        .or_default()
-        .push(invocation_id.to_string());
+    queue_pending_cancel(
+        first_task.runner_id.clone(),
+        invocation_id,
+        delivery.pending_cancels,
+    );
     let recover_after_termination = match &first_task.isolation {
         RunnerIsolation::Cooperative => false,
         RunnerIsolation::HardProcess(handle) => handle.terminate().is_ok(),
     };
+    if !recover_after_termination {
+        let _ = core.retire_runner_instance(
+            first_task.runner_id.clone(),
+            host_failure(
+                "host.runner.isolated",
+                format!(
+                    "runner {} did not stop in time and is out of service",
+                    first_task.runner_id
+                ),
+            )
+            .error()
+            .clone(),
+        );
+    }
     draining_invocations.insert(
         invocation_id.to_string(),
         DrainingInvocation {
@@ -397,6 +459,33 @@ fn isolate_invocation(
     {
         let _ = pool.isolate(worker_id);
     }
+}
+
+/// Ends the entries that nobody cancelled when their batch is given up on for one that was.
+///
+/// They do not go back to the queue: the Host cannot tell which of them had effects already, and
+/// a runner without a process of its own does not come back after its worker was isolated.
+fn fail_interrupted_entries(core: &mut CoreRuntime, batch: &RunningBatch, entries: &[TaskHandle]) {
+    let task_leases: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| core.tasks().get(&entry.task_id)?.lease.clone())
+        .collect();
+    if task_leases.is_empty() {
+        return;
+    }
+    let _ = core.complete_runner_dispatch(RunnerCompletion {
+        runner: None,
+        task_leases,
+        batch_id: batch.batch_id.clone(),
+        expected_entries: Vec::new(),
+        result: Err(host_failure(
+            "host.runner.batch_interrupted",
+            format!(
+                "another task of the batch ignored its cancellation, runner {} was interrupted",
+                batch.runner_id
+            ),
+        )),
+    });
 }
 
 pub(super) fn task_status(core: &CoreRuntime, task_id: impl AsRef<str>) -> Option<TaskStatus> {
@@ -432,24 +521,6 @@ fn remove_running_batch_entries(
     for lease in &completion.task_leases {
         running_batches_by_task.remove(&lease.task_id);
     }
-}
-
-pub(super) fn cancel_async_invocation(
-    invocation_id: &str,
-    config: &HostRuntimeConfig,
-    running_batches_by_task: &mut BTreeMap<TaskId, RunningBatch>,
-) -> bool {
-    let handle = running_batches_by_task
-        .values()
-        .find(|task| task.invocation_id == invocation_id)
-        .and_then(|task| task.async_handle.clone());
-    let Some(handle) = handle else {
-        return false;
-    };
-    config
-        .async_executor
-        .as_ref()
-        .is_some_and(|executor| executor.cancel(&handle).unwrap_or(false))
 }
 
 /// Answers whoever is waiting on a resource invocation. An offloaded command

@@ -43,7 +43,10 @@ Advanced deployments may override `worker_threads`, `blocking_threads`, `pool_qu
 `pool_max_inflight_bytes`, and `max_isolated_workers`, but zero values fail Host startup.
 `runner_wall_clock_timeout_ms`, `cancel_grace_period_ms`, and `worker_health_timeout_ms` enable
 Host supervision deadlines. A wall-clock timeout is a hard termination guarantee only for process
-runners; native runners remain cooperative and may cause the pool to report degraded health.
+runners; native runners remain cooperative and may cause the pool to report degraded health. A
+native runner that ignores a deadline, or a cancellation for longer than the grace period, is out
+of service until a reload replaces it, which has to wait for the stuck call to return. Until then
+tasks that only this runner accepts fail with `host.runner.isolated`.
 
 ## Control IPC
 

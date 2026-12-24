@@ -867,11 +867,12 @@ pub struct TaskAwaitRunnerAdapter {
     client: RuntimeClientRef,
     factory: BoxedTaskAwaitRunner,
     invocations: HashMap<TaskId, AsyncInvocation>,
-    invocation_tasks: HashMap<String, TaskId>,
     allow_self_call: bool,
 }
 
 struct AsyncInvocation {
+    /// The host invocation that polled this task last. A batch shares one among its tasks.
+    invocation_id: String,
     future: Pin<Box<dyn Future<Output = RuntimeResult<RunnerResult>> + Send>>,
     pending: Arc<Mutex<Option<PendingAwait>>>,
 }
@@ -887,7 +888,6 @@ impl TaskAwaitRunnerAdapter {
             client,
             factory,
             invocations: HashMap::new(),
-            invocation_tasks: HashMap::new(),
             allow_self_call: true,
         }
     }
@@ -895,21 +895,6 @@ impl TaskAwaitRunnerAdapter {
     pub fn with_self_call_policy(mut self, allow_self_call: bool) -> Self {
         self.allow_self_call = allow_self_call;
         self
-    }
-
-    fn track_invocation(&mut self, task_id: &TaskId, invocation_id: &str) {
-        if invocation_id.is_empty() {
-            return;
-        }
-        self.invocation_tasks
-            .insert(invocation_id.to_owned(), task_id.clone());
-    }
-
-    fn remove_invocation_by_task(&mut self, task_id: &TaskId) -> Option<AsyncInvocation> {
-        let invocation = self.invocations.remove(task_id)?;
-        self.invocation_tasks
-            .retain(|_, known_task_id| known_task_id != task_id);
-        Some(invocation)
     }
 }
 
@@ -959,13 +944,11 @@ impl Runner for TaskAwaitRunnerAdapter {
         Ok(CompletionBatch::from_results(&batch, results))
     }
 
+    /// Drops the future of one task if given its id, or of every task of a whole invocation.
     fn cancel(&mut self, invocation_id: &str) -> RuntimeResult<()> {
-        if let Some(task_id) = self.invocation_tasks.get(invocation_id).cloned() {
-            self.remove_invocation_by_task(&task_id);
-        } else if self.invocations.contains_key(invocation_id) {
-            // Hosts may address an idle async invocation by task id after the
-            // worker has returned the adapter to Core between polls.
-            self.remove_invocation_by_task(&TaskId::from(invocation_id));
+        if self.invocations.remove(invocation_id).is_none() {
+            self.invocations
+                .retain(|_, invocation| invocation.invocation_id != invocation_id);
         }
         Ok(())
     }
@@ -1025,14 +1008,20 @@ impl TaskAwaitRunnerAdapter {
                 ),
             };
             let future = (self.factory)(async_ctx, task);
-            self.invocations
-                .insert(task_id.clone(), AsyncInvocation { future, pending });
+            self.invocations.insert(
+                task_id.clone(),
+                AsyncInvocation {
+                    invocation_id: String::new(),
+                    future,
+                    pending,
+                },
+            );
         }
-        self.track_invocation(&task_id, &invocation_id);
         let invocation = self
             .invocations
             .get_mut(&task_id)
             .expect("invocation inserted before poll");
+        invocation.invocation_id = invocation_id;
         *invocation
             .pending
             .lock()
@@ -1041,7 +1030,7 @@ impl TaskAwaitRunnerAdapter {
         let mut cx = Context::from_waker(&waker);
         match invocation.future.as_mut().poll(&mut cx) {
             Poll::Ready(result) => {
-                self.remove_invocation_by_task(&task_id);
+                self.invocations.remove(&task_id);
                 result
             }
             Poll::Pending => {
@@ -1064,7 +1053,7 @@ impl TaskAwaitRunnerAdapter {
                         status: RunnerStatus::Waiting,
                     })
                 } else {
-                    self.remove_invocation_by_task(&task_id);
+                    self.invocations.remove(&task_id);
                     Err(mutsuki_runtime_core::RuntimeFailure::new(
                         mutsuki_runtime_contracts::RuntimeError::new(
                             mutsuki_runtime_contracts::ERR_RUNNER_AWAITABLE_UNSUPPORTED,

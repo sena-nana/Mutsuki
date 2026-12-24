@@ -21,6 +21,8 @@ class PythonRunnerBackend:
         self._cancelled_invocations: set[tuple[str, str]] = set()
         self._active_invocations: set[tuple[str, str]] = set()
         self._max_pending_cancels = max_pending_cancels
+        # The Host also cancels a task that its runner had finished already.
+        self._last_tasks: dict[str, frozenset[str]] = {}
 
     def register_runner(self, runner: Runner) -> None:
         self._runners[runner.descriptor.runner_id] = runner
@@ -64,13 +66,17 @@ class PythonRunnerBackend:
             ctx = replace(ctx, cancel_requested=True)
         runner = self._runner(runner_id)
         self._active_invocations.add(invocation)
+        self._last_tasks[runner_id] = frozenset(entry.task_id for entry in batch.entries)
         try:
             return await runner.run_batch(ctx, batch)
         finally:
             self._active_invocations.discard(invocation)
 
     async def cancel_runner(self, runner_id: str, invocation_id: str) -> None:
-        runner = self._runner(runner_id)
+        if await self._runner(runner_id).cancel(invocation_id):
+            return
+        if invocation_id in self._last_tasks.get(runner_id, ()):
+            return
         invocation = (runner_id, invocation_id)
         if (
             invocation not in self._active_invocations
@@ -87,7 +93,6 @@ class PythonRunnerBackend:
             )
         if invocation not in self._active_invocations:
             self._cancelled_invocations.add(invocation)
-        await runner.cancel(invocation_id)
 
     async def dispose_runner(self, runner_id: str) -> None:
         runner = self._runner(runner_id)

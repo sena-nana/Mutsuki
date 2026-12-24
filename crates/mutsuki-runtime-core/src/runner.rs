@@ -53,6 +53,15 @@ pub trait RunnerManagementHandle: Send + Sync + fmt::Debug {
     fn cancels_in_process(&self) -> bool {
         false
     }
+
+    /// Whether the runner no longer works on this task of its running batch and will not begin
+    /// it any more once it was cancelled.
+    ///
+    /// The Host asks when a cancelled entry is still there after the grace period. By default
+    /// it takes the entry for one that ignores the cancel and interrupts the batch.
+    fn has_let_go(&self, _task_id: &str) -> bool {
+        false
+    }
 }
 
 #[derive(Clone)]

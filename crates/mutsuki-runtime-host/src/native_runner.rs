@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use mutsuki_runtime_contracts::{
-    CompletionBatch, EntryCompletion, RunnerContext, RunnerDescriptor, RunnerResult, RunnerStatus,
-    Task, WorkBatch,
+    BatchEntry, CompletionBatch, EntryCompletion, RunnerContext, RunnerDescriptor, RunnerResult,
+    RunnerStatus, Task, TaskId, WorkBatch,
 };
 use mutsuki_runtime_core::{Runner, RunnerManagementHandle, RuntimeResult};
 
@@ -23,62 +23,110 @@ enum NativeHandler {
     CancellableBorrowed(BorrowedCancellableNativeEntryHandler),
 }
 
-/// Host-local cooperative cancellation state for one in-process invocation.
+/// Host-local cooperative cancellation state for one entry of an in-process invocation.
 ///
 /// This probe is deliberately not part of `RunnerContext` or any wire contract.
 /// Native domain code should query it immediately before irreversible side
 /// effects and periodically while performing long-running work.
 #[derive(Clone, Debug)]
 pub struct CancellationProbe {
-    requested: Arc<AtomicBool>,
+    batch: Arc<BatchCancellation>,
+    entry: usize,
 }
 
 impl CancellationProbe {
     pub fn is_cancelled(&self) -> bool {
-        self.requested.load(Ordering::Acquire)
+        self.batch.is_cancelled(self.entry)
     }
+}
+
+/// What was cancelled of one invocation: everything, or single entries by task id.
+#[derive(Debug, Default)]
+struct BatchCancellation {
+    invocation_id: String,
+    task_ids: Vec<TaskId>,
+    /// The entry the handler works on now.
+    current: AtomicUsize,
+    whole: AtomicBool,
+    /// Lets an entry check stay lock-free until a single entry is cancelled.
+    any_entry: AtomicBool,
+    entries: Mutex<BTreeSet<String>>,
+}
+
+impl BatchCancellation {
+    fn is_cancelled(&self, entry: usize) -> bool {
+        self.whole.load(Ordering::Acquire)
+            || (self.any_entry.load(Ordering::Acquire)
+                && self
+                    .entries
+                    .lock()
+                    .expect("native cancellation entries lock poisoned")
+                    .contains(self.task_ids[entry].as_str()))
+    }
+
+    fn request(&self, invocation_or_task_id: &str) {
+        if invocation_or_task_id == self.invocation_id {
+            self.whole.store(true, Ordering::Release);
+            return;
+        }
+        self.entries
+            .lock()
+            .expect("native cancellation entries lock poisoned")
+            .insert(invocation_or_task_id.into());
+        self.any_entry.store(true, Ordering::Release);
+    }
+}
+
+/// A runner instance works on one batch at a time.
+#[derive(Debug, Default)]
+struct NativeCancellations {
+    active: Option<Arc<BatchCancellation>>,
+    /// Requests for a dispatched batch that its worker has not begun yet.
+    early: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
-struct NativeCancellationRegistry {
-    invocations: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
-}
+struct NativeCancellationRegistry(Mutex<NativeCancellations>);
 
 impl NativeCancellationRegistry {
-    fn probe(&self, invocation_id: &str) -> CancellationProbe {
-        let mut invocations = self
-            .invocations
-            .lock()
-            .expect("native cancellation registry lock poisoned");
-        invocations.retain(|known_id, _| known_id == invocation_id);
-        let requested = invocations
-            .entry(invocation_id.to_string())
-            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
-            .clone();
-        CancellationProbe { requested }
-    }
-
-    fn request(&self, invocation_id: &str) {
-        self.invocations
+    fn state(&self) -> MutexGuard<'_, NativeCancellations> {
+        self.0
             .lock()
             .expect("native cancellation registry lock poisoned")
-            .entry(invocation_id.to_string())
-            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
-            .store(true, Ordering::Release);
     }
 
-    fn finish(&self, invocation_id: &str) {
-        self.invocations
-            .lock()
-            .expect("native cancellation registry lock poisoned")
-            .remove(invocation_id);
+    fn begin(&self, invocation_id: &str, entries: &[BatchEntry]) -> Arc<BatchCancellation> {
+        let mut state = self.state();
+        let batch = Arc::new(BatchCancellation {
+            invocation_id: invocation_id.into(),
+            task_ids: entries.iter().map(|entry| entry.task_id.clone()).collect(),
+            ..Default::default()
+        });
+        for early in std::mem::take(&mut state.early) {
+            if early == invocation_id || entries.iter().any(|entry| entry.task_id == early) {
+                batch.request(&early);
+            }
+        }
+        state.active = Some(batch.clone());
+        batch
+    }
+
+    fn request(&self, invocation_or_task_id: &str) {
+        let mut state = self.state();
+        match &state.active {
+            Some(batch) => batch.request(invocation_or_task_id),
+            None => {
+                state.early.insert(invocation_or_task_id.into());
+            }
+        }
+    }
+
+    fn finish(&self) {
+        self.state().active = None;
     }
 
     fn clear(&self) {
-        self.invocations
-            .lock()
-            .expect("native cancellation registry lock poisoned")
-            .clear();
+        *self.state() = NativeCancellations::default();
     }
 }
 
@@ -90,6 +138,13 @@ impl RunnerManagementHandle for NativeCancellationRegistry {
 
     fn cancels_in_process(&self) -> bool {
         true
+    }
+
+    fn has_let_go(&self, task_id: &str) -> bool {
+        self.state().active.as_ref().is_none_or(|batch| {
+            let current = batch.task_ids.get(batch.current.load(Ordering::Acquire));
+            current.is_none_or(|current| current != task_id)
+        })
     }
 
     fn dispose(&self) -> RuntimeResult<()> {
@@ -156,11 +211,11 @@ impl NativeRunner {
     }
 }
 
-struct NativeInvocationGuard(Arc<NativeCancellationRegistry>, String);
+struct NativeInvocationGuard(Arc<NativeCancellationRegistry>);
 
 impl Drop for NativeInvocationGuard {
     fn drop(&mut self) {
-        self.0.finish(&self.1);
+        self.0.finish();
     }
 }
 
@@ -174,11 +229,15 @@ impl Runner for NativeRunner {
         ctx: RunnerContext,
         batch: WorkBatch,
     ) -> RuntimeResult<CompletionBatch> {
-        let probe = self.cancellations.probe(&ctx.invocation_id);
-        let _invocation_guard =
-            NativeInvocationGuard(self.cancellations.clone(), ctx.invocation_id.clone());
+        let cancellation = self.cancellations.begin(&ctx.invocation_id, &batch.entries);
+        let _invocation_guard = NativeInvocationGuard(self.cancellations.clone());
         let mut results = Vec::with_capacity(batch.entries.len());
-        for entry in &batch.entries {
+        for (index, entry) in batch.entries.iter().enumerate() {
+            cancellation.current.store(index, Ordering::Release);
+            let probe = CancellationProbe {
+                batch: cancellation.clone(),
+                entry: index,
+            };
             if probe.is_cancelled() {
                 results.push(cancelled_entry(entry));
                 continue;
@@ -216,7 +275,7 @@ impl Runner for NativeRunner {
                 NativeHandler::Owned(handler) => handler(ctx.clone(), task.into_owned()),
                 NativeHandler::Borrowed(handler) => handler(&ctx, task.as_ref()),
                 NativeHandler::CancellableOwned(handler) => {
-                    handler(ctx.clone(), task.into_owned(), probe.clone())
+                    handler(ctx.clone(), task.into_owned(), probe)
                 }
                 NativeHandler::CancellableBorrowed(handler) => handler(&ctx, task.as_ref(), &probe),
             };

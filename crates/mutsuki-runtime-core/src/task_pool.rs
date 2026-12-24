@@ -1,10 +1,10 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use mutsuki_runtime_contracts::{
-    ERR_TASK_NOT_FOUND, ExecutorId, RunnerDescriptor, RunnerId, RuntimeError, SurfaceOccupancy,
-    Task, TaskAwait, TaskId, TaskLease, TaskStatus,
+    CancelPolicy, ERR_TASK_NOT_FOUND, ExecutorId, RunnerDescriptor, RunnerId, RuntimeError,
+    SurfaceOccupancy, Task, TaskAwait, TaskId, TaskLease, TaskStatus,
 };
 use serde_json::Value;
 
@@ -121,7 +121,7 @@ pub struct TaskPool {
     waits_by_parent: HashMap<TaskId, Vec<TaskAwait>>,
     /// Children whose outcome an unfinished parent may still read, and per child how many such
     /// parents there are.
-    retained_by_parent: HashMap<TaskId, BTreeSet<TaskId>>,
+    retained_by_parent: HashMap<TaskId, BTreeMap<TaskId, CancelPolicy>>,
     retaining_parents: HashMap<TaskId, usize>,
     indexes: TaskIndexes,
     ready_selector_cache: RefCell<HashMap<RunnerId, [ReadySelector; 4]>>,
@@ -485,6 +485,24 @@ impl TaskPool {
         transitions::wake_due_tasks(self, current_step)
     }
 
+    /// Ready tasks that `runner` accepts and none of `others` does.
+    pub(crate) fn ready_only_for(
+        &self,
+        runner: &RunnerDescriptor,
+        others: &[&RunnerDescriptor],
+    ) -> Vec<TaskId> {
+        let shared: Vec<_> = others
+            .iter()
+            .flat_map(|other| self.ready_dispatch_queues(other))
+            .collect();
+        self.ready_dispatch_queues(runner)
+            .into_iter()
+            .filter(|queue| !shared.iter().any(|other| std::ptr::eq(*other, *queue)))
+            .flatten()
+            .map(|key| key.task_id().clone())
+            .collect()
+    }
+
     pub fn reject_ready(
         &mut self,
         task_id: impl AsRef<str>,
@@ -530,7 +548,8 @@ impl TaskPool {
         transitions::request_cancel_by_core(self, task_id, current_step, failure)
     }
 
-    pub(crate) fn cancellation_requested(&self, task_id: impl AsRef<str>) -> bool {
+    /// Whether a running task was cancelled and only waits for its runner to return.
+    pub fn cancellation_requested(&self, task_id: impl AsRef<str>) -> bool {
         self.pending_cancellations.contains_key(task_id.as_ref())
     }
 
@@ -615,8 +634,15 @@ impl TaskPool {
         &mut self,
         parent_task_id: &TaskId,
         children: impl IntoIterator<Item = TaskId>,
+        cancel_policy: &CancelPolicy,
     ) {
-        awaits::retain_for_parent(self, parent_task_id, children);
+        awaits::retain_for_parent(self, parent_task_id, children, cancel_policy);
+    }
+
+    /// Unfinished children that end with `parent_task_id` when it is cancelled: the awaited one
+    /// and all others submitted through its awaits, whether or not a wait link names them now.
+    pub(crate) fn cascade_children(&self, parent_task_id: impl AsRef<str>) -> Vec<TaskId> {
+        awaits::cascade_children(self, parent_task_id)
     }
 
     pub fn rebind_ready_generation(&mut self, old_generation: u64, new_generation: u64) -> usize {

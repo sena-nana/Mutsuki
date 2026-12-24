@@ -26,7 +26,7 @@ class ScalarPythonRunner(Protocol):
 
     async def run_one(self, ctx: RunnerContext, task: Task) -> RunnerResult: ...
 
-    async def cancel(self, invocation_id: str) -> None: ...
+    async def cancel(self, invocation_id: str) -> bool | None: ...
 
     async def dispose(self) -> None: ...
 
@@ -78,8 +78,8 @@ class ScalarBatchAdapter:
             )
         return CompletionBatch.from_results(batch, results)
 
-    async def cancel(self, invocation_id: str) -> None:
-        await self._runner.cancel(invocation_id)
+    async def cancel(self, invocation_id: str) -> bool | None:
+        return await self._runner.cancel(invocation_id)
 
     async def dispose(self) -> None:
         await self._runner.dispose()

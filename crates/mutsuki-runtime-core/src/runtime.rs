@@ -527,6 +527,56 @@ impl CoreRuntime {
         due_tasks.len()
     }
 
+    /// Takes an instance that a dispatch still holds out of service for good. Once a runner has
+    /// none left, the tasks that only it accepts fail with `failure`, now and later, instead of
+    /// waiting for ever. A reload that brings the runner anew ends this.
+    ///
+    /// This is about the active generation: the dispatch must not come from a runner that a reload
+    /// has replaced since. The Host ensures it by draining a runner's dispatches before replacing
+    /// it. The caller must not return the instance with the completion of that dispatch.
+    pub fn retire_runner_instance(
+        &mut self,
+        runner_id: impl Into<RunnerId>,
+        failure: RuntimeError,
+    ) -> RuntimeResult<usize> {
+        self.registry.retire_instance(runner_id.into(), failure);
+        self.reject_tasks_of_retired_runners()
+    }
+
+    pub(crate) fn reject_tasks_of_retired_runners(&mut self) -> RuntimeResult<usize> {
+        if !self.registry.has_retired_instances() {
+            return Ok(0);
+        }
+        let descriptors = self.registry.descriptor_snapshot();
+        let (gone, serving): (Vec<_>, Vec<_>) = descriptors
+            .iter()
+            .partition(|descriptor| self.registry.retirement(descriptor).is_some());
+        let mut rejected = 0;
+        loop {
+            let tasks: Vec<_> = gone
+                .iter()
+                .filter_map(|runner| Some((runner, self.registry.retirement(runner)?)))
+                .flat_map(|(runner, failure)| {
+                    self.tasks
+                        .ready_only_for(runner, &serving)
+                        .into_iter()
+                        .map(move |task_id| (task_id, failure.clone()))
+                })
+                .collect();
+            if tasks.is_empty() {
+                return Ok(rejected);
+            }
+            for (task_id, failure) in tasks {
+                // Two retired runners may have accepted the same task.
+                if self.tasks.reject_ready(&task_id, failure.clone()).is_ok() {
+                    self.record_task_terminal_event(&task_id, "task.failed", Some(failure));
+                    self.wake_tasks_waiting_on(&task_id)?;
+                    rejected += 1;
+                }
+            }
+        }
+    }
+
     pub(crate) fn reject_stale_ready_tasks(&mut self) -> RuntimeResult<usize> {
         let stale_tasks: Vec<_> = self
             .tasks

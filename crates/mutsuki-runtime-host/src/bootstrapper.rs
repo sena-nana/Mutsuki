@@ -1019,6 +1019,10 @@ impl RunnerManagementHandle for ScopeOwnedManagementHandle {
         self.0.cancels_in_process()
     }
 
+    fn has_let_go(&self, task_id: &str) -> bool {
+        self.0.has_let_go(task_id)
+    }
+
     fn dispose(&self) -> RuntimeResult<()> {
         Ok(())
     }

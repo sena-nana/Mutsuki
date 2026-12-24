@@ -1,7 +1,7 @@
 use std::collections::hash_map::Entry;
 
 use mutsuki_runtime_contracts::{
-    ERR_TASK_CLAIM_CONFLICT, TaskAwait, TaskId, TaskLease, WakeCondition,
+    CancelPolicy, ERR_TASK_CLAIM_CONFLICT, TaskAwait, TaskId, TaskLease, WakeCondition,
 };
 
 use super::{TaskPool, transitions};
@@ -44,6 +44,7 @@ pub(super) fn wait_on_task(
         task_pool,
         &lease.task_id,
         [task_await.child.task_id.clone()],
+        &task_await.cancel_policy,
     );
     task_pool
         .waits_by_child
@@ -66,13 +67,17 @@ pub(super) fn retain_for_parent(
     task_pool: &mut TaskPool,
     parent_task_id: &TaskId,
     children: impl IntoIterator<Item = TaskId>,
+    cancel_policy: &CancelPolicy,
 ) {
     let retained = task_pool
         .retained_by_parent
         .entry(parent_task_id.clone())
         .or_default();
     for child in children {
-        if !retained.insert(child.clone()) {
+        if retained
+            .insert(child.clone(), cancel_policy.clone())
+            .is_some()
+        {
             continue;
         }
         let parents = task_pool
@@ -99,6 +104,7 @@ pub(super) fn release_children(task_pool: &mut TaskPool, parent_task_id: &TaskId
         .retained_by_parent
         .remove(parent_task_id)
         .unwrap_or_default()
+        .into_keys()
     {
         if let Entry::Occupied(mut parents) = task_pool.retaining_parents.entry(child.clone()) {
             *parents.get_mut() -= 1;
@@ -109,6 +115,26 @@ pub(super) fn release_children(task_pool: &mut TaskPool, parent_task_id: &TaskId
         }
     }
     released
+}
+
+pub(super) fn cascade_children(
+    task_pool: &TaskPool,
+    parent_task_id: impl AsRef<str>,
+) -> Vec<TaskId> {
+    task_pool
+        .retained_by_parent
+        .get(parent_task_id.as_ref())
+        .into_iter()
+        .flatten()
+        .filter(|(child, cancel_policy)| {
+            **cancel_policy == CancelPolicy::Cascade
+                && task_pool
+                    .tasks
+                    .get(*child)
+                    .is_some_and(|record| !transitions::is_terminal_status(&record.status))
+        })
+        .map(|(child, _)| child.clone())
+        .collect()
 }
 
 pub(super) fn awaits_for_parent(task_pool: &TaskPool, task_id: impl AsRef<str>) -> Vec<TaskAwait> {

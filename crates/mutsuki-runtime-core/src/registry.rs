@@ -5,7 +5,7 @@ use mutsuki_runtime_contracts::{
     ContractSurface, ERR_REGISTRY_FROZEN, ERR_REGISTRY_UNAUTHORIZED, ERR_RELOAD_BLOCKED,
     ExecutionClass, ExecutorId, HandlerBinding, InvocationMode, OrderingRequirement, PayloadLayout,
     PluginId, ProtocolClass, ProtocolId, RunnerConcurrency, RunnerDescriptor, RunnerId,
-    RunnerPurity, RuntimeLoadPlan, SurfaceCompatibility, SurfaceId, SurfaceOccupancy,
+    RunnerPurity, RuntimeError, RuntimeLoadPlan, SurfaceCompatibility, SurfaceId, SurfaceOccupancy,
 };
 
 use crate::{AsyncBatchHandler, Runner, RuntimeResult};
@@ -21,7 +21,14 @@ pub struct RunnerRegistry {
     /// Registry generation each runner's instances joined under. A targeted reload retains the
     /// runners it does not replace, so they serve dispatches of every generation since.
     introduced: HashMap<RunnerId, u64>,
+    retired: HashMap<RunnerId, RetiredInstances>,
     frozen: bool,
+}
+
+/// Instances lent to a dispatch that will not come back.
+struct RetiredInstances {
+    count: usize,
+    failure: RuntimeError,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,11 +107,7 @@ impl RunnerRegistry {
             return Err(duplicate_runner(&runner_id));
         }
         let runners = self.runners.entry(runner_id.clone()).or_default();
-        let allowed_instances = match descriptor.concurrency {
-            RunnerConcurrency::Sharded { instances } => instances,
-            _ => 1,
-        };
-        if runners.len() >= allowed_instances {
+        if runners.len() >= instance_count(&descriptor) {
             return Err(duplicate_runner(&runner_id));
         }
         runners.push(runner);
@@ -162,6 +165,7 @@ impl RunnerRegistry {
         }
         self.heartbeats.remove(runner_id);
         self.capabilities.remove(runner_id);
+        self.retired.remove(runner_id);
         self.async_handlers.remove(runner_id);
         self.descriptors.remove(runner_id);
         self.rebuild_descriptor_snapshot();
@@ -197,10 +201,7 @@ impl RunnerRegistry {
 
     pub(crate) fn validate_instance_counts(&self) -> RuntimeResult<()> {
         for descriptor in self.descriptors.values() {
-            let expected = match descriptor.concurrency {
-                RunnerConcurrency::Sharded { instances } => instances,
-                _ => 1,
-            };
+            let expected = instance_count(descriptor);
             let actual = self
                 .runners
                 .get(descriptor.runner_id.as_str())
@@ -350,6 +351,26 @@ impl RunnerRegistry {
         None
     }
 
+    /// Notes that an instance lent to a dispatch will not come back, and why.
+    pub(crate) fn retire_instance(&mut self, runner_id: RunnerId, failure: RuntimeError) {
+        self.retired
+            .entry(runner_id)
+            .and_modify(|retired| retired.count += 1)
+            .or_insert(RetiredInstances { count: 1, failure });
+    }
+
+    /// Why no instance of a runner is left, if that is so.
+    pub(crate) fn retirement(&self, descriptor: &RunnerDescriptor) -> Option<&RuntimeError> {
+        self.retired
+            .get(&descriptor.runner_id)
+            .filter(|retired| retired.count >= instance_count(descriptor))
+            .map(|retired| &retired.failure)
+    }
+
+    pub(crate) fn has_retired_instances(&self) -> bool {
+        !self.retired.is_empty()
+    }
+
     pub(crate) fn async_handler(
         &self,
         runner_id: impl AsRef<str>,
@@ -385,6 +406,9 @@ impl RunnerRegistry {
             if let Some(introduced) = self.introduced.remove(&runner_id) {
                 target.introduced.insert(runner_id.clone(), introduced);
             }
+            if let Some(retired) = self.retired.remove(&runner_id) {
+                target.retired.insert(runner_id.clone(), retired);
+            }
             target.descriptors.insert(runner_id, descriptor);
         }
         retained.rebuild_descriptor_snapshot();
@@ -395,6 +419,7 @@ impl RunnerRegistry {
     pub(crate) fn absorb(&mut self, mut other: Self) {
         for runner_id in other.descriptors.keys() {
             self.introduced.remove(runner_id);
+            self.retired.remove(runner_id);
         }
         self.introduced
             .extend(std::mem::take(&mut other.introduced));
@@ -460,6 +485,13 @@ fn normalized_descriptor(mut descriptor: RunnerDescriptor) -> RunnerDescriptor {
     descriptor.accepted_protocol_ids.sort();
     descriptor.accepted_protocol_ids.dedup();
     descriptor
+}
+
+fn instance_count(descriptor: &RunnerDescriptor) -> usize {
+    match descriptor.concurrency {
+        RunnerConcurrency::Sharded { instances } => instances,
+        _ => 1,
+    }
 }
 
 fn duplicate_runner(runner_id: impl std::fmt::Display) -> crate::RuntimeFailure {
