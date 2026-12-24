@@ -279,7 +279,7 @@ fn standard_dispatch_capacity(
     let exclusive_blocked = matches!(
         descriptor.concurrency,
         mutsuki_runtime_contracts::RunnerConcurrency::Exclusive
-    ) && load.running_count.saturating_add(load.waiting_count) > 0;
+    ) && load.running_count > 0;
     if available_batches == 0 || exclusive_blocked || load.waiting_count >= limits.max_waiting {
         return (0, 0);
     }
@@ -398,6 +398,22 @@ mod tests {
         assert_eq!(
             standard_dispatch_capacity(&descriptor(), &load, &limits, 4, 0, 4),
             (0, 0)
+        );
+    }
+
+    #[test]
+    fn suspended_entries_do_not_occupy_an_exclusive_runner() {
+        let load = RunnerLoad {
+            running_count: 0,
+            waiting_count: 3,
+            queued_count: 2,
+            queued_by_lane: Default::default(),
+            pending_weight: 5,
+        };
+
+        assert_eq!(
+            standard_dispatch_capacity(&descriptor(), &load, &RunnerLimits::default(), 4, 0, 4),
+            (1, 1)
         );
     }
 

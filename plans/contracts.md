@@ -443,6 +443,7 @@ Scheduler v1 不是公开 wire contract，也不进入 `PluginManifest` / `Runti
 - `HostCapacity` 必须暴露 running / queued batch 与 entry 数、saturation、
   preferred batch size、max running batches、max entry concurrency 和 max inflight bytes，
   供 host scheduler 只读决策。Exclusive 已有 active batch 时 hard capacity 必须为 `0`；
+  Waiting entry 已归还 lease 与 runner 实例，只计入 `max_inflight`，不算 active batch；
   Reentrant/Sharded 则按声明和剩余容量计算。
 - scheduler 不能执行 task、不能创建子 task、不能完成 task、不能修改 TaskPool、
   不能访问真实资源本体。
