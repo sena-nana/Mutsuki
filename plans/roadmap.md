@@ -119,7 +119,7 @@ SDK helper types 与更细粒度 compatibility rules 后续在协议 wire shape 
     scheduler 与 executor/pool 分别校验声明、容量和资源冲突，多批次不再被全局夹成 1。
   - Task terminal history 默认保持既有无限保留语义；长期 Host 可显式配置
     `TaskHistoryRetention`，把 terminal TaskRecord 与已淘汰 task id 防重窗口分别限制为固定
-    容量。受 child wait link 保护的 terminal record 在 waiter 消费前不会淘汰；累计 submitted、
+    容量。被等待的 child 及其同批 child 在 parent 结束前不会淘汰；累计 submitted、
     attempt 和 evicted 统计不因淘汰回退。
   - Waiting task 释放当前 `TaskLease`，但保留 `owner_runner`；wake 后的 continuation
     只能由原 runner reclaim，并计入 runner waiting / inflight 负载统计。

@@ -99,8 +99,9 @@ environment id。
 - registry freeze 后的 descriptor iteration 必须使用排序快照；ready backlog 计数必须由
   protocol/selector/step/generation 增量索引给出，不能在 load 计算和 claim 时重复扫描。
 - Task terminal history 上限只能显式启用；默认保留既有无限 outcome 语义。启用时 terminal
-  record、payload byte cache、wait link 与防重 tombstone 必须一起保持有界，受 child wait
-  保护的 record 不得提前淘汰，累计统计不能随 record 淘汰回退。
+  record、payload byte cache、wait link 与防重 tombstone 必须一起保持有界；被等待的 child 及其
+  同批 child 在 parent 结束前不得淘汰，也不进入淘汰队列，使每次终结的淘汰成本保持均摊常数；
+  累计统计不能随 record 淘汰回退。
 - Task 一次只能通过一个 TaskLease 交给一个 Runner / Executor 执行。
 - 小型 task 业务结果通过 `RunnerResult.output` 原子提交并由 terminal
   `TaskOutcome::Completed.output` 读取；大结果使用 provider-owned `output_ref`。生命周期

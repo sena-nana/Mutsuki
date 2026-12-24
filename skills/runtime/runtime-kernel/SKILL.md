@@ -16,6 +16,9 @@ source of task, runner, lease, generation, ordering, cancellation, trace, and co
   executor completions reach the actor through `send_nonblocking`, never a blocking send on a runtime
   worker. Kernel commit/event tasks keep typed local payloads; count wire bytes with
   `compact_json_len` instead of encoding.
+- Bounded task history only holds records nobody awaits: every child a parent submits through an
+  await is retained until that parent ends. A renewed await on a child that already finished wakes
+  the parent at commit instead of failing.
 - One scheduler pass shares the async executor (and each class pool) across runners: a runner reserves
   only the batches its ready backlog can fill, never its whole descriptor budget, or idle
   `Reentrant` runners starve later runners in the same pass.

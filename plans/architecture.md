@@ -126,9 +126,12 @@ TaskRecord 内部以 `Arc<Task>` 保持一次权威任务对象，claim 到 buil
 但 runtime 调度热路径不得使用该 API。
 
 Terminal TaskRecord 默认无限保留，以保持既有 TaskHandle outcome 和 runtime 生命周期内
-task id 唯一语义。长期 Host 可以显式启用 `TaskHistoryRetention`：Core 按 created sequence
-淘汰超过上限的 terminal record，同时保留一个独立有界的 evicted task id 防重窗口；仍被
-parent continuation 引用的 child record 在 wait link 消费前受保护。淘汰后的旧 handle 查询
+task id 唯一语义。长期 Host 可以显式启用 `TaskHistoryRetention`：Core 按进入历史的先后
+淘汰超过上限的 terminal record，同时保留一个独立有界的 evicted task id 防重窗口。被等待的
+child（包括同一批提交的全部 child）在 parent 结束前不进入历史，也不占用历史上限：wait link
+在 child 结束时就消费，此时 parent 尚未读取结果，不能作为保护依据。parent 以任何方式结束
+（完成、失败、取消、过期、Abort）后，child 按普通历史淘汰；没有 parent 等待的 record 直接进入
+历史。一个 parent 运行期间占用的内存因此随它的调用数增长，历史上限不约束这一部分。淘汰后的旧 handle 查询
 结构化返回 task not found；防重窗口过期后 task id 可以再次使用。要求永久 outcome 或永久
 幂等键的产品必须把历史放在外部持久层，或保持默认无限策略，不能把 Core 内存当归档库。
 

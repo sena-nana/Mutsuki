@@ -843,6 +843,288 @@ fn evicted_task_id_rejects_submit_batch_before_partial_enqueue() {
     assert!(runtime.tasks().get("new-before-duplicate").is_none());
 }
 
+/// A parent that submits three calls and awaits them one after the other, the way the SDK's
+/// `call_batch` does: the wait link always names a single child.
+fn batch_parent_runtime(retention: TaskHistoryRetention) -> CoreRuntime {
+    let parent = runner_descriptor("parent.runner", "parent.work", RunnerPurity::Pure);
+    let child = runner_descriptor("child.runner", "child.work", RunnerPurity::Pure);
+    let plan = load_plan(vec![parent.clone(), child.clone()], Vec::new());
+    let runners: Vec<Box<dyn Runner>> = runners_with_kernel!(
+        boxed_runner!(parent, |task| {
+            if task.continuation_ref.is_some() {
+                return RunnerResult::completed(task.task_id.clone());
+            }
+            let call = |index| {
+                Task::new(
+                    format!("{}:call:{index}", task.task_id),
+                    "child.work",
+                    json!({}),
+                )
+            };
+            let mut result = await_child_result(task, call(1));
+            result.tasks.extend([call(2), call(3)]);
+            result
+        }),
+        completed_runner!(child),
+    );
+    let mut runtime = CoreRuntime::boot(plan, runners).unwrap();
+    runtime.configure_task_history_retention(Some(retention));
+    runtime
+}
+
+fn call_statuses(runtime: &CoreRuntime, parent: &str) -> Vec<Option<TaskStatus>> {
+    (1..=3)
+        .map(|index| runtime.task_status(&format!("{parent}:call:{index}")))
+        .collect()
+}
+
+#[test]
+fn finished_children_of_a_batch_stay_readable_until_the_parent_ends() {
+    let mut runtime = batch_parent_runtime(TaskHistoryRetention::new(0, 16));
+    runtime
+        .enqueue_task(Task::new("parent", "parent.work", json!({})))
+        .unwrap();
+    runtime.tick_once().unwrap();
+    // The awaited child finishes last, so its siblings have no wait link at any time.
+    for call in ["parent:call:3", "parent:call:2", "parent:call:1"] {
+        runtime.expire_task(call, "test").unwrap();
+        runtime
+            .submit_task(Task::new(format!("other-{call}"), "child.work", json!({})))
+            .and_then(|other| runtime.cancel_task_handle(&other))
+            .unwrap();
+    }
+
+    assert_eq!(
+        call_statuses(&runtime, "parent"),
+        vec![Some(TaskStatus::Expired); 3]
+    );
+    assert_eq!(runtime.tasks().retained_terminal_records(), 3);
+
+    runtime.run_until_idle(4).unwrap();
+    assert!(runtime.tasks().records().is_empty());
+}
+
+#[test]
+fn terminal_history_stays_bounded_over_many_parents_however_they_end() {
+    let mut runtime = batch_parent_runtime(TaskHistoryRetention::new(4, 16));
+    for turn in 0..60 {
+        let parent = format!("parent-{turn}");
+        let handle = runtime
+            .submit_task(Task::new(&parent, "parent.work", json!({})))
+            .unwrap();
+        match turn % 4 {
+            0 => {}
+            1 => {
+                runtime.tick_once().unwrap();
+                runtime.cancel_task_handle(&handle).unwrap();
+            }
+            2 => {
+                runtime.tick_once().unwrap();
+                runtime.expire_task(&parent, "deadline").unwrap();
+            }
+            _ => {
+                runtime.tick_once().unwrap();
+                runtime.dead_letter_task(&parent, "retries").unwrap();
+            }
+        }
+        runtime.run_until_idle(8).unwrap();
+        assert_eq!(
+            runtime.tasks().records().len(),
+            runtime.tasks().retained_terminal_records()
+        );
+        assert!(runtime.tasks().retained_terminal_records() <= 4);
+    }
+
+    runtime
+        .submit_task(Task::new("aborted", "parent.work", json!({})))
+        .unwrap();
+    runtime.tick_once().unwrap();
+    runtime.abort("shutdown").unwrap();
+    assert!(runtime.tasks().records().len() <= 4);
+}
+
+/// The child of a renewed await can finish between the parent's poll and the commit of its
+/// `Waiting` result. Nothing would wake that parent later.
+#[test]
+fn renewed_await_on_a_child_that_just_finished_wakes_the_parent_at_once() {
+    let parent = runner_descriptor("parent.runner", "parent.work", RunnerPurity::Pure);
+    let child = runner_descriptor("child.runner", "child.work", RunnerPurity::Pure);
+    let plan = load_plan(vec![parent.clone(), child.clone()], Vec::new());
+    let polls = Arc::new(Mutex::new(0));
+    let seen = polls.clone();
+    let runners: Vec<Box<dyn Runner>> = runners_with_kernel!(
+        Box::new(ResultListRunner::new(parent, move |task| {
+            let mut polls = seen.lock().expect("polls mutex poisoned");
+            *polls += 1;
+            let call = |index| Task::new(format!("call-{index}"), "child.work", json!({}));
+            let mut result = await_child_result(task, call(1));
+            match *polls {
+                1 => result.tasks.push(call(2)),
+                2 => {
+                    result = await_child_result(task, call(2));
+                    result.tasks.clear();
+                }
+                _ => return RunnerResult::completed(task.task_id.clone()),
+            }
+            result
+        })) as Box<dyn Runner>,
+        completed_runner!(child),
+    );
+    let mut runtime = CoreRuntime::boot(plan, runners).unwrap();
+    runtime.configure_task_history_retention(Some(TaskHistoryRetention::new(0, 16)));
+    runtime
+        .enqueue_task(Task::new("parent", "parent.work", json!({})))
+        .unwrap();
+    runtime.tick_once().unwrap();
+    runtime.expire_task("call-1", "test").unwrap();
+
+    let (_, dispatches) = runtime
+        .claim_ready_dispatches(
+            |descriptor, _load, _step, _generation| {
+                let limit = usize::from(descriptor.runner_id == "parent.runner");
+                Ok(ScheduleDecision::new("test", limit, "claim").clamp_to(limit))
+            },
+            None,
+        )
+        .unwrap();
+    let completions = dispatches
+        .into_iter()
+        .map(super::lifecycle::execute_dispatch)
+        .collect::<Vec<_>>();
+    assert_eq!(*polls.lock().expect("polls mutex poisoned"), 2);
+    runtime.expire_task("call-2", "test").unwrap();
+    for completion in completions {
+        runtime.complete_runner_dispatch(completion).unwrap();
+    }
+
+    assert_eq!(runtime.task_status("parent"), Some(TaskStatus::Ready));
+    assert_eq!(runtime.task_status("call-2"), Some(TaskStatus::Expired));
+    runtime.run_until_idle(4).unwrap();
+    assert_eq!(*polls.lock().expect("polls mutex poisoned"), 3);
+    assert!(runtime.tasks().records().is_empty());
+}
+
+/// A parent that awaits the task `X`, which it submits itself only if `submits` is set.
+fn runtime_awaiting_x(submits: bool, retention: TaskHistoryRetention) -> CoreRuntime {
+    let parent = runner_descriptor("parent.runner", "parent.work", RunnerPurity::Pure);
+    let child = runner_descriptor("child.runner", "child.work", RunnerPurity::Pure);
+    let plan = load_plan(vec![parent.clone(), child.clone()], Vec::new());
+    let runners: Vec<Box<dyn Runner>> = runners_with_kernel!(
+        boxed_runner!(parent, move |task| {
+            if task.continuation_ref.is_some() {
+                return RunnerResult::completed(task.task_id.clone());
+            }
+            let mut result = await_child_result(task, Task::new("X", "child.work", json!({})));
+            if !submits {
+                result.tasks.clear();
+            }
+            result
+        }),
+        completed_runner!(child),
+    );
+    let mut runtime = CoreRuntime::boot(plan, runners).unwrap();
+    runtime.configure_task_history_retention(Some(retention));
+    runtime
+        .enqueue_task(Task::new("X", "child.work", json!({})))
+        .unwrap();
+    runtime.run_until_idle(4).unwrap();
+    assert_eq!(runtime.task_status("X"), Some(TaskStatus::Completed));
+    runtime
+        .enqueue_task(Task::new("parent", "parent.work", json!({})))
+        .unwrap();
+    runtime
+}
+
+fn finish_other_tasks(runtime: &mut CoreRuntime, prefix: &str, count: usize) {
+    for index in 0..count {
+        let other = runtime
+            .submit_task(Task::new(
+                format!("{prefix}-{index}"),
+                "child.work",
+                json!({}),
+            ))
+            .unwrap();
+        runtime.cancel_task_handle(&other).unwrap();
+    }
+}
+
+/// Lets one runner work on one batch while the ready tasks of all others stay queued.
+fn run_only(runtime: &mut CoreRuntime, runner_id: &str) {
+    let (_, dispatches) = runtime
+        .claim_ready_dispatches(
+            |descriptor, _load, _step, _generation| {
+                let limit = usize::from(descriptor.runner_id == runner_id);
+                Ok(ScheduleDecision::new("test", limit, "claim").clamp_to(limit))
+            },
+            None,
+        )
+        .unwrap();
+    for dispatch in dispatches {
+        runtime
+            .complete_runner_dispatch(super::lifecycle::execute_dispatch(dispatch))
+            .unwrap();
+    }
+}
+
+#[test]
+fn abort_with_suspended_parents_keeps_terminal_history_bounded() {
+    // Every order in which a parent and its unfinished children can end occurs over the rounds.
+    for limit in [0, 2, 4, 9, 64] {
+        for _ in 0..40 {
+            let mut runtime = batch_parent_runtime(TaskHistoryRetention::new(limit, 64));
+            for parent in 0..6 {
+                runtime
+                    .enqueue_task(Task::new(
+                        format!("parent-{parent}"),
+                        "parent.work",
+                        json!({}),
+                    ))
+                    .unwrap();
+            }
+            for _ in 0..6 {
+                run_only(&mut runtime, "parent.runner");
+            }
+            assert_eq!(runtime.tasks().statistics().waiting, 6);
+            let submitted = runtime.tasks().statistics().submitted_total as usize;
+
+            runtime.abort("shutdown").unwrap();
+
+            assert_eq!(runtime.tasks().records().len(), limit.min(submitted));
+        }
+    }
+}
+
+#[test]
+fn awaiting_a_task_that_already_finished_protects_its_result() {
+    let mut runtime = runtime_awaiting_x(false, TaskHistoryRetention::new(1, 64));
+    runtime.tick_once().unwrap();
+    assert_eq!(runtime.task_status("parent"), Some(TaskStatus::Ready));
+
+    finish_other_tasks(&mut runtime, "during", 3);
+    assert_eq!(runtime.task_status("X"), Some(TaskStatus::Completed));
+
+    runtime.run_until_idle(4).unwrap();
+    finish_other_tasks(&mut runtime, "after", 3);
+    assert_eq!(runtime.task_status("parent"), None);
+    assert_eq!(runtime.task_status("X"), None);
+    assert_eq!(runtime.tasks().records().len(), 1);
+}
+
+#[test]
+fn duplicate_output_id_of_a_waiting_result_leaves_the_finished_task_in_history_once() {
+    let mut runtime = runtime_awaiting_x(true, TaskHistoryRetention::new(3, 64));
+    let failure = runtime.tick_once().unwrap_err();
+    assert_eq!(failure.error().code, ERR_TASK_DUPLICATE);
+    assert_eq!(runtime.task_status("X"), Some(TaskStatus::Completed));
+
+    runtime.expire_task("parent", "test").unwrap();
+    finish_other_tasks(&mut runtime, "other", 1);
+    assert_eq!(runtime.tasks().records().len(), 3);
+    finish_other_tasks(&mut runtime, "later", 6);
+    assert_eq!(runtime.tasks().records().len(), 3);
+    assert_eq!(runtime.task_status("X"), None);
+}
+
 #[test]
 fn runner_dispatch_unknown_result_fails_leased_task_without_retry() {
     let worker = runner_descriptor("worker", "sim.work", RunnerPurity::Pure);

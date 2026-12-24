@@ -438,8 +438,8 @@ pub(super) fn abort_all(
     aborted.sort();
     for task_id in &finalized {
         crate::task_pool::awaits::remove_waits_for_parent(task_pool, task_id);
-        task_pool.record_terminal_task(task_id);
     }
+    task_pool.record_terminal_tasks(&finalized);
     aborted
 }
 

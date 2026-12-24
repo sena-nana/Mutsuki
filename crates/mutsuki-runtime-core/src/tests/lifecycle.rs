@@ -5,7 +5,7 @@ use crate::*;
 
 use super::fixtures::*;
 
-fn execute_dispatch(dispatch: RunnerDispatch) -> RunnerCompletion {
+pub(super) fn execute_dispatch(dispatch: RunnerDispatch) -> RunnerCompletion {
     let RunnerDispatch {
         target,
         ctx,

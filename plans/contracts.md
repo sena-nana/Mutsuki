@@ -334,7 +334,7 @@ runner result 将派生/返回的全部 task id；若与 TaskPool 已有 record 
 默认 TaskPool 在 runtime 生命周期内保留全部 terminal TaskRecord，因此 TaskHandle outcome
 持续可查且 task id 永久防重。Core/Host 可以通过非 wire 的 `TaskHistoryRetention` 显式选择
 有界历史：超过 `max_terminal_records` 的最旧 terminal record 连同 payload byte cache 一起
-淘汰，仍被 wait link 引用的 child 暂缓淘汰；淘汰 id 进入容量为
+淘汰；被等待的 child 及其同批 child 在 parent 结束前可查，且不计入该上限；淘汰 id 进入容量为
 `max_evicted_task_ids` 的防重窗口。旧 handle 在 record 淘汰后返回 `task.not_found`，防重窗口
 过期后同一字符串 task id 可重新入池。该策略不能伪装成持久归档或永久幂等存储；需要长期
 outcome/idempotency 的 Host 必须使用外部持久层或保持默认无限保留。
@@ -406,7 +406,8 @@ runner 未在本 tick 内提交 terminal / waiting / blocked 状态，lease 到�
 
 - Core 保存当前 task `continuation_ref`。
 - Core 注册 child task terminal 状态到 parent task wake 的 wait link。
-- `TaskAwait.child` 必须指向已存在或本次 runner result 显式返回的未终止 child task；
+- `TaskAwait.child` 必须指向已存在或本次 runner result 显式返回的 child task；它可以已经
+  终止，此时 parent 立即被唤醒，child 的 record 移出历史并受保护到 parent 结束；
   child handle 的 protocol、target binding、trace/correlation 必须与 child task descriptor
   一致，且 child task 必须继承 parent task 的 trace/correlation。
 - 当前 task 释放 `TaskLease`，runner 不因 await 被长期占用。

@@ -53,6 +53,12 @@ impl CoreRuntime {
             &values,
             &resources,
         )?;
+        let awaited_batch = task_await.is_some().then(|| {
+            tasks
+                .iter()
+                .map(|task| task.task_id.clone())
+                .collect::<Vec<_>>()
+        });
         self.route_result_outputs(
             runner,
             &task_id,
@@ -65,6 +71,9 @@ impl CoreRuntime {
                 resources,
             },
         )?;
+        if let Some(children) = awaited_batch {
+            self.tasks.retain_for_parent(&task_id, children);
+        }
         self.commit_result_status(runner, lease, task_id, status, task_await, output)
     }
 
@@ -131,13 +140,6 @@ impl CoreRuntime {
                 format!("task.await.child.{}", task_await.child.task_id),
             )
         })?;
-        if is_terminal_task_status(&child.status) {
-            return Err(crate::runtime_failure(
-                mutsuki_runtime_contracts::ERR_TASK_CLAIM_CONFLICT,
-                "runtime.result_router",
-                format!("task.await.child_terminal.{}", task_await.child.task_id),
-            ));
-        }
         validate_await_child_task(parent_task_id, &parent.task, task_await, &child.task)
     }
 
@@ -220,6 +222,9 @@ impl CoreRuntime {
                 return Ok(1);
             }
             RunnerStatus::Waiting => {
+                let child_id = task_await
+                    .as_ref()
+                    .map(|task_await| task_await.child.task_id.clone());
                 if let Some(task_await) = task_await {
                     self.tasks
                         .wait_on_task(lease, self.current_step, task_await)?;
@@ -233,6 +238,15 @@ impl CoreRuntime {
                     BTreeMap::from([("status".into(), ScalarValue::String("waiting".into()))]),
                     None,
                 );
+                // The child may have finished between the parent's poll and this commit; its own
+                // completion found no parent to wake.
+                if let Some(child_id) = child_id
+                    && self
+                        .task_status(&child_id)
+                        .is_some_and(|status| is_terminal_task_status(&status))
+                {
+                    self.wake_tasks_waiting_on(&child_id)?;
+                }
             }
             RunnerStatus::Blocked => {
                 self.tasks.block(lease, self.current_step)?;

@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use mutsuki_runtime_contracts::{
@@ -119,9 +119,14 @@ pub struct TaskPool {
     pending_cancellations: HashMap<TaskId, PendingCancellation>,
     waits_by_child: HashMap<TaskId, Vec<TaskAwait>>,
     waits_by_parent: HashMap<TaskId, Vec<TaskAwait>>,
+    /// Children whose outcome an unfinished parent may still read, and per child how many such
+    /// parents there are.
+    retained_by_parent: HashMap<TaskId, BTreeSet<TaskId>>,
+    retaining_parents: HashMap<TaskId, usize>,
     indexes: TaskIndexes,
     ready_selector_cache: RefCell<HashMap<RunnerId, [ReadySelector; 4]>>,
     payload_wire_bytes: HashMap<TaskId, usize>,
+    /// Terminal records no parent retains, oldest first and each once.
     terminal_order: VecDeque<TaskId>,
     evicted_task_ids: HashSet<TaskId>,
     evicted_task_order: VecDeque<TaskId>,
@@ -207,7 +212,10 @@ impl TaskPool {
             let mut terminal = self
                 .tasks
                 .values()
-                .filter(|record| transitions::is_terminal_status(&record.status))
+                .filter(|record| {
+                    transitions::is_terminal_status(&record.status)
+                        && !self.retaining_parents.contains_key(&record.task.task_id)
+                })
                 .map(|record| (record.task.created_sequence, record.task.task_id.clone()))
                 .collect::<Vec<_>>();
             terminal.sort_by_key(|(sequence, _)| *sequence);
@@ -454,6 +462,8 @@ impl TaskPool {
         transitions::defer_leased(self, lease, current_step)
     }
 
+    /// Suspends the leased task until `task_await.child` ends. The child may already have ended;
+    /// the caller then has to wake its waiters, as after any terminal transition.
     pub fn wait_on_task(
         &mut self,
         lease: &TaskLease,
@@ -598,9 +608,15 @@ impl TaskPool {
     }
 
     pub fn take_waits_for_child(&mut self, child_task_id: impl AsRef<str>) -> Vec<TaskAwait> {
-        let waits = awaits::take_waits_for_child(self, child_task_id);
-        self.compact_terminal_history();
-        waits
+        awaits::take_waits_for_child(self, child_task_id)
+    }
+
+    pub(crate) fn retain_for_parent(
+        &mut self,
+        parent_task_id: &TaskId,
+        children: impl IntoIterator<Item = TaskId>,
+    ) {
+        awaits::retain_for_parent(self, parent_task_id, children);
     }
 
     pub fn rebind_ready_generation(&mut self, old_generation: u64, new_generation: u64) -> usize {
@@ -636,33 +652,43 @@ impl TaskPool {
     }
 
     pub(super) fn record_terminal_task(&mut self, task_id: impl AsRef<str>) {
-        if self.history_retention.is_some() {
-            self.terminal_order
-                .push_back(TaskId::from(task_id.as_ref()));
-            self.compact_terminal_history();
+        self.record_terminal_tasks(&[TaskId::from(task_id.as_ref())]);
+    }
+
+    /// Moves tasks that ended together, and the children only they retained, into the terminal
+    /// history. A child can be on both sides, so nothing is queued before all are released.
+    fn record_terminal_tasks(&mut self, task_ids: &[TaskId]) {
+        let mut ended = Vec::new();
+        for task_id in task_ids {
+            ended.extend(awaits::release_children(self, task_id));
+            ended.push(task_id.clone());
         }
+        if self.history_retention.is_none() {
+            return;
+        }
+        let mut queued = HashSet::new();
+        for task_id in ended {
+            let evictable = !self.retaining_parents.contains_key(&task_id)
+                && self
+                    .tasks
+                    .get(&task_id)
+                    .is_some_and(|record| transitions::is_terminal_status(&record.status));
+            if evictable && queued.insert(task_id.clone()) {
+                self.terminal_order.push_back(task_id);
+            }
+        }
+        self.compact_terminal_history();
     }
 
     fn compact_terminal_history(&mut self) {
         let Some(retention) = self.history_retention else {
             return;
         };
-        let mut protected_examined = 0;
-        while self.terminal_order.len() > retention.max_terminal_records
-            && protected_examined < self.terminal_order.len()
-        {
+        while self.terminal_order.len() > retention.max_terminal_records {
             let task_id = self
                 .terminal_order
                 .pop_front()
                 .expect("terminal history length checked above");
-            if self.waits_by_child.contains_key(&task_id)
-                || self.waits_by_parent.contains_key(&task_id)
-            {
-                self.terminal_order.push_back(task_id);
-                protected_examined += 1;
-                continue;
-            }
-            protected_examined = 0;
             let status = self
                 .tasks
                 .get(&task_id)

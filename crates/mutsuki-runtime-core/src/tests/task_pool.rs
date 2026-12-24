@@ -149,7 +149,7 @@ fn bounded_terminal_history_evicts_records_and_keeps_a_bounded_id_horizon() {
 }
 
 #[test]
-fn terminal_child_is_retained_until_waiters_are_consumed() {
+fn terminal_child_is_retained_until_its_parent_ends() {
     let descriptor = runner_descriptor("worker", "sim.work", RunnerPurity::Pure);
     let mut pool = TaskPool::default();
     pool.configure_history_retention(Some(TaskHistoryRetention::new(0, 8)));
@@ -190,7 +190,12 @@ fn terminal_child_is_retained_until_waiters_are_consumed() {
     pool.complete(&child_lease, 1).unwrap();
     assert!(pool.get("child").is_some());
     assert_eq!(pool.take_waits_for_child("child").len(), 1);
-    assert!(pool.get("child").is_none());
+    assert!(pool.get("child").is_some());
+    pool.configure_history_retention(Some(TaskHistoryRetention::new(0, 8)));
+    assert!(pool.get("child").is_some());
+
+    pool.cancel_by_core("parent", 1).unwrap();
+    assert!(pool.records().is_empty());
 }
 
 #[test]
