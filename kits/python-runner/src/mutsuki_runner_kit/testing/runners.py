@@ -30,8 +30,9 @@ class EchoRunner:
     async def run_batch(self, ctx: RunnerContext, batch: WorkBatch) -> CompletionBatch:
         return await self._adapter.run_batch(ctx, batch)
 
-    async def cancel(self, invocation_id: str) -> None:
+    async def cancel(self, invocation_id: str) -> bool | None:
         self.cancelled.append(invocation_id)
+        return None
 
     async def dispose(self) -> None:
         self.disposed = True

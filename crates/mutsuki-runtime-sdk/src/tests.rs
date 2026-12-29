@@ -195,7 +195,7 @@ fn task_handle_future_polls_until_outcome() {
         trace_id: None,
         correlation_id: None,
     };
-    let mut future = Box::pin(TaskHandleFuture::new(client.clone(), handle));
+    let mut future = std::pin::pin!(TaskHandleFuture::new(client.clone(), handle));
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);
 

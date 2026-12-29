@@ -44,39 +44,6 @@ impl DispatchBudget {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dispatch_budget_preserves_bounded_multi_batch_capacity() {
-        let budget = DispatchBudget {
-            max_entries: 8,
-            max_batches: 4,
-            max_bytes: usize::MAX,
-            lane_budget: BTreeMap::new(),
-        }
-        .clamp_to(8);
-
-        assert_eq!(budget.max_entries, 8);
-        assert_eq!(budget.max_batches, 4);
-    }
-
-    #[test]
-    fn empty_dispatch_budget_has_no_active_batch() {
-        let budget = DispatchBudget {
-            max_entries: 8,
-            max_batches: 4,
-            max_bytes: usize::MAX,
-            lane_budget: BTreeMap::new(),
-        }
-        .clamp_to(0);
-
-        assert_eq!(budget.max_entries, 0);
-        assert_eq!(budget.max_batches, 0);
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduleDecision {
     pub scheduler_id: String,
@@ -119,5 +86,38 @@ impl ScheduleDecision {
         self.budget = budget;
         self.dispatch_limit = self.dispatch_limit.min(self.budget.max_entries);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_budget_preserves_bounded_multi_batch_capacity() {
+        let budget = DispatchBudget {
+            max_entries: 8,
+            max_batches: 4,
+            max_bytes: usize::MAX,
+            lane_budget: BTreeMap::new(),
+        }
+        .clamp_to(8);
+
+        assert_eq!(budget.max_entries, 8);
+        assert_eq!(budget.max_batches, 4);
+    }
+
+    #[test]
+    fn empty_dispatch_budget_has_no_active_batch() {
+        let budget = DispatchBudget {
+            max_entries: 8,
+            max_batches: 4,
+            max_bytes: usize::MAX,
+            lane_budget: BTreeMap::new(),
+        }
+        .clamp_to(0);
+
+        assert_eq!(budget.max_entries, 0);
+        assert_eq!(budget.max_batches, 0);
     }
 }

@@ -352,7 +352,7 @@ fn run_bounded(threads: usize) -> Sample {
 }
 
 fn percent_change(before: f64, after: f64) -> Option<f64> {
-    (before != 0.0).then(|| (after / before - 1.0) * 100.0)
+    (before != 0.0).then_some((after / before - 1.0) * 100.0)
 }
 
 fn percent_change_optional(before: Option<Summary>, after: Option<Summary>) -> Option<f64> {
