@@ -20,6 +20,8 @@
 - `mutsuki.agent.session/create|get|append|snapshot|fork@1` 由 AgentKit Session Runner
   统一拥有；Host 可注入 `SessionPersistence`，但不得解释或复制 transcript、事件序号和
   fork 语义。
+  实现 `OnDemandSessionPersistence` 的 Host 可用 `SessionStore::on_demand` 按需读取，内存中只保留
+  最近使用的若干个 Session；读不出的 Session 在使用时报错，不会被替换，也不影响其他 Session。
 - `AgentRunRequest.turn_id` 允许产品绑定稳定 turn；`permission_mode` 为 `ask`、`full` 或
   `read_only`。`full` 仍由 Agent loop 生成版本化批准，`read_only` 将写操作转为结构化
   tool error 后回送模型，不调用目标 effect Runner。

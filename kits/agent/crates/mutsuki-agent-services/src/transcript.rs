@@ -21,6 +21,79 @@ pub trait SessionPersistence: Send + Sync {
     fn store(&self, session: &AgentSession) -> AgentResult<()>;
 }
 
+/// Persistence that can read one session, so that the store only holds those used last. The store is
+/// locked during every call, so none of them may call back into it.
+pub trait OnDemandSessionPersistence: SessionPersistence {
+    /// The ids of all stored sessions, also of those that cannot be read.
+    fn session_ids(&self) -> AgentResult<Vec<String>>;
+    /// `None` if it is not stored. Fails if it cannot be read, which says nothing about the others.
+    fn load_session(&self, session_id: &str) -> AgentResult<Option<AgentSession>>;
+}
+
+/// The sessions in memory. All of them if `on_demand` is `None`; otherwise those used last.
+#[derive(Default)]
+struct LoadedSessions {
+    sessions: BTreeMap<String, AgentSession>,
+    on_demand: Option<OnDemand>,
+}
+
+struct OnDemand {
+    persistence: Arc<dyn OnDemandSessionPersistence>,
+    most: usize,
+    /// The one used last at the end.
+    used: Vec<String>,
+}
+
+impl LoadedSessions {
+    /// `None` if there is no such session. Every change is stored before it is made here, so that
+    /// one which is dropped loses nothing.
+    fn load(&mut self, session_id: &str) -> AgentResult<Option<&mut AgentSession>> {
+        let Some(on_demand) = &mut self.on_demand else {
+            return Ok(self.sessions.get_mut(session_id));
+        };
+        if !self.sessions.contains_key(session_id) {
+            let Some(session) = on_demand.persistence.load_session(session_id)? else {
+                return Ok(None);
+            };
+            // Otherwise it would be stored over the session that it names.
+            if session.session_id != session_id || session.profile_id.trim().is_empty() {
+                return Err(AgentError::new(
+                    "agent.session.persistence_invalid",
+                    format!("what is stored as session `{session_id}` is not that session"),
+                ));
+            }
+            self.sessions.insert(session_id.to_owned(), session);
+        }
+        self.note_use(session_id);
+        Ok(self.sessions.get_mut(session_id))
+    }
+
+    fn insert(&mut self, session: AgentSession) {
+        let session_id = session.session_id.clone();
+        self.sessions.insert(session_id.clone(), session);
+        self.note_use(&session_id);
+    }
+
+    /// Reads the session again when it is used next, if that is possible.
+    fn forget(&mut self, session_id: &str) {
+        if let Some(on_demand) = &mut self.on_demand {
+            on_demand.used.retain(|used| used != session_id);
+            self.sessions.remove(session_id);
+        }
+    }
+
+    fn note_use(&mut self, session_id: &str) {
+        let Some(on_demand) = &mut self.on_demand else {
+            return;
+        };
+        on_demand.used.retain(|used| used != session_id);
+        on_demand.used.push(session_id.to_owned());
+        while on_demand.used.len() > on_demand.most {
+            self.sessions.remove(&on_demand.used.remove(0));
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionStore {
     inner: Arc<SessionStoreInner>,
@@ -29,7 +102,7 @@ pub struct SessionStore {
 struct SessionStoreInner {
     next_id: AtomicU64,
     next_subscriber: AtomicU64,
-    sessions: Mutex<BTreeMap<String, AgentSession>>,
+    sessions: Mutex<LoadedSessions>,
     subscribers: Mutex<SessionEventSubscribers>,
     persistence: Option<Arc<dyn SessionPersistence>>,
 }
@@ -82,7 +155,7 @@ impl Default for SessionStoreInner {
         Self {
             next_id: AtomicU64::new(0),
             next_subscriber: AtomicU64::new(0),
-            sessions: Mutex::new(BTreeMap::new()),
+            sessions: Mutex::default(),
             subscribers: Mutex::new(BTreeMap::new()),
             persistence: None,
         }
@@ -110,14 +183,40 @@ impl SessionStore {
             }
         }
         for session_id in sessions.keys() {
-            if let Some(id) = session_id
-                .strip_prefix("agent-session-")
-                .and_then(|id| id.parse::<u64>().ok())
-            {
-                next_id = next_id.max(id);
-            }
+            next_id = next_id.max(number_of(session_id));
         }
-        Ok(Self {
+        let sessions = LoadedSessions {
+            sessions,
+            on_demand: None,
+        };
+        Ok(Self::with(sessions, next_id, persistence))
+    }
+
+    /// Reads a session when it is used and holds at most `most` of them. One that cannot be read
+    /// fails when it is used, and is not replaced.
+    pub fn on_demand(
+        persistence: Arc<dyn OnDemandSessionPersistence>,
+        most: usize,
+    ) -> AgentResult<Self> {
+        let ids = persistence.session_ids()?;
+        let next_id = ids.iter().map(|id| number_of(id)).max().unwrap_or(0);
+        let sessions = LoadedSessions {
+            sessions: BTreeMap::new(),
+            on_demand: Some(OnDemand {
+                persistence: persistence.clone(),
+                most: most.max(1),
+                used: Vec::new(),
+            }),
+        };
+        Ok(Self::with(sessions, next_id, persistence))
+    }
+
+    fn with(
+        sessions: LoadedSessions,
+        next_id: u64,
+        persistence: Arc<dyn SessionPersistence>,
+    ) -> Self {
+        Self {
             inner: Arc::new(SessionStoreInner {
                 next_id: AtomicU64::new(next_id),
                 next_subscriber: AtomicU64::new(0),
@@ -125,7 +224,7 @@ impl SessionStore {
                 subscribers: Mutex::new(BTreeMap::new()),
                 persistence: Some(persistence),
             }),
-        })
+        }
     }
 
     pub fn create(&self, request: AgentSessionCreateRequest) -> AgentResult<AgentSession> {
@@ -147,7 +246,7 @@ impl SessionStore {
             .sessions
             .lock()
             .expect("session store mutex poisoned");
-        if let Some(existing) = sessions.get(&session_id) {
+        if let Some(existing) = sessions.load(&session_id)? {
             if existing.profile_id == request.profile_id {
                 return Ok(existing.clone());
             }
@@ -164,7 +263,7 @@ impl SessionStore {
         );
         session.title = request.title;
         self.persist(&session)?;
-        sessions.insert(session_id, session.clone());
+        sessions.insert(session.clone());
         Ok(session)
     }
 
@@ -173,7 +272,7 @@ impl SessionStore {
             .sessions
             .lock()
             .expect("session store mutex poisoned")
-            .get(&request.session_id)
+            .load(&request.session_id)?
             .cloned()
             .ok_or_else(|| {
                 AgentError::not_found(format!("session `{}` not found", request.session_id))
@@ -188,7 +287,7 @@ impl SessionStore {
             .sessions
             .lock()
             .expect("session store mutex poisoned");
-        let session = sessions.get_mut(&request.session_id).ok_or_else(|| {
+        let session = sessions.load(&request.session_id)?.ok_or_else(|| {
             AgentError::not_found(format!("session `{}` not found", request.session_id))
         })?;
         // Validate before mutating so a rejected append leaves the session as is.
@@ -217,6 +316,8 @@ impl SessionStore {
             session.events.truncate(event_len);
             session.next_event_sequence = next_event_sequence;
             session.turn_count = turn_count;
+            // The storage may hold another state than the one that was read.
+            sessions.forget(&session_id);
             return Err(error);
         }
         let updated = session.clone();
@@ -230,13 +331,13 @@ impl SessionStore {
         session_id: &str,
         after_sequence: u64,
     ) -> AgentResult<SessionEventSubscription> {
-        let sessions = self
+        let mut sessions = self
             .inner
             .sessions
             .lock()
             .expect("session store mutex poisoned");
         let replay = sessions
-            .get(session_id)
+            .load(session_id)?
             .ok_or_else(|| AgentError::not_found(format!("session `{session_id}` not found")))?
             .events
             .iter()
@@ -305,13 +406,13 @@ impl SessionStore {
             .sessions
             .lock()
             .expect("session store mutex poisoned");
-        if sessions.contains_key(&request.target_session_id) {
+        if sessions.load(&request.target_session_id)?.is_some() {
             return Err(AgentError::invalid_input(format!(
                 "session `{}` already exists",
                 request.target_session_id
             )));
         }
-        let source = sessions.get(&request.source_session_id).ok_or_else(|| {
+        let source = sessions.load(&request.source_session_id)?.ok_or_else(|| {
             AgentError::not_found(format!("session `{}` not found", request.source_session_id))
         })?;
         let mut forked = AgentSession::new(
@@ -346,7 +447,7 @@ impl SessionStore {
             .collect();
         forked.next_event_sequence = next_event_sequence;
         self.persist(&forked)?;
-        sessions.insert(request.target_session_id, forked.clone());
+        sessions.insert(forked.clone());
         Ok(forked)
     }
 
@@ -356,6 +457,13 @@ impl SessionStore {
         }
         Ok(())
     }
+}
+
+fn number_of(session_id: &str) -> u64 {
+    session_id
+        .strip_prefix("agent-session-")
+        .and_then(|id| id.parse().ok())
+        .unwrap_or(0)
 }
 
 fn session_through_turn(
@@ -461,6 +569,207 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(conflict.code, "agent.invalid_input");
+    }
+
+    impl OnDemandSessionPersistence for MemoryPersistence {
+        fn session_ids(&self) -> AgentResult<Vec<String>> {
+            Ok(self.sessions.lock().unwrap().keys().cloned().collect())
+        }
+
+        fn load_session(&self, session_id: &str) -> AgentResult<Option<AgentSession>> {
+            if session_id == UNREADABLE {
+                return Err(AgentError::new(
+                    "agent.session.persistence_invalid",
+                    "injected damage",
+                ));
+            }
+            Ok(self.sessions.lock().unwrap().get(session_id).cloned())
+        }
+    }
+
+    const UNREADABLE: &str = "unreadable";
+
+    fn create(store: &SessionStore, session_id: Option<&str>) -> AgentResult<AgentSession> {
+        store.create(AgentSessionCreateRequest {
+            session_id: session_id.map(str::to_owned),
+            profile_id: "coding".into(),
+            title: None,
+        })
+    }
+
+    fn say(store: &SessionStore, session_id: &str, text: String) -> AgentResult<AgentSession> {
+        store.append(AgentSessionAppendRequest {
+            session_id: session_id.into(),
+            messages: vec![AgentMessage::user(text)],
+            events: Vec::new(),
+            advance_turn: true,
+        })
+    }
+
+    fn get(store: &SessionStore, session_id: &str) -> AgentResult<AgentSession> {
+        store.get(AgentSessionGetRequest {
+            session_id: session_id.into(),
+        })
+    }
+
+    fn fork(store: &SessionStore, source: &str, target: &str) -> AgentResult<AgentSession> {
+        store.fork(AgentSessionForkRequest {
+            source_session_id: source.into(),
+            target_session_id: target.into(),
+            title: None,
+            through_turn_id: None,
+        })
+    }
+
+    fn record(store: &SessionStore, session_id: &str, sequence: u64) -> AgentResult<AgentSession> {
+        let event = AgentEventEnvelope {
+            session_id: session_id.into(),
+            sequence,
+            meta: Default::default(),
+            event: mutsuki_agent_contracts::AgentEvent::TurnState {
+                turn_id: "turn".into(),
+                status: "running".into(),
+            },
+        };
+        store.append(AgentSessionAppendRequest {
+            session_id: session_id.into(),
+            messages: Vec::new(),
+            events: vec![event],
+            advance_turn: false,
+        })
+    }
+
+    #[test]
+    fn an_on_demand_store_keeps_few_sessions_and_all_their_content() {
+        let persistence = Arc::new(MemoryPersistence::default());
+        let store = SessionStore::on_demand(persistence.clone(), 2).unwrap();
+        let ids: Vec<String> = (0..5).map(|index| format!("session-{index}")).collect();
+        for id in &ids {
+            create(&store, Some(id)).unwrap();
+        }
+        std::thread::scope(|scope| {
+            for id in &ids {
+                let store = &store;
+                scope.spawn(move || {
+                    for round in 0..20 {
+                        say(store, id, format!("{id} {round}")).unwrap();
+                    }
+                });
+            }
+        });
+
+        for id in &ids {
+            let session = get(&store, id).unwrap();
+            let said: Vec<String> = (0..20).map(|round| format!("{id} {round}")).collect();
+            let texts = session.messages.iter().map(|message| &message.content);
+            assert!(texts.eq(&said));
+            assert_eq!(session.turn_count, 20);
+        }
+        assert_eq!(store.inner.sessions.lock().unwrap().sessions.len(), 2);
+
+        let forked = fork(&store, &ids[0], "forked").unwrap();
+        assert_eq!(forked.messages.len(), 20);
+        let again = fork(&store, &ids[0], &ids[1]);
+        assert!(again.is_err(), "a session that is not in memory exists too");
+
+        let numbered = create(&store, None).unwrap().session_id;
+        let reopened = SessionStore::on_demand(persistence, 2).unwrap();
+        assert_ne!(create(&reopened, None).unwrap().session_id, numbered);
+        assert_eq!(get(&reopened, "forked").unwrap(), forked);
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_read_is_not_replaced_and_harms_no_other() {
+        let persistence = Arc::new(MemoryPersistence::default());
+        let damaged = AgentSession::new(
+            UNREADABLE,
+            "coding",
+            session_resource_ref(UNREADABLE, SESSION_OWNER_ID),
+            session_cell_ref(UNREADABLE, SESSION_OWNER_ID),
+        );
+        persistence.store(&damaged).unwrap();
+        let store = SessionStore::on_demand(persistence.clone(), 2).unwrap();
+        create(&store, Some("other")).unwrap();
+
+        for refused in [
+            create(&store, Some(UNREADABLE)),
+            say(&store, UNREADABLE, "hello".into()),
+            get(&store, UNREADABLE),
+            fork(&store, UNREADABLE, "forked"),
+            fork(&store, "other", UNREADABLE),
+            store
+                .subscribe_events(UNREADABLE, 0)
+                .map(|_| damaged.clone()),
+        ] {
+            assert_eq!(
+                refused.unwrap_err().code,
+                "agent.session.persistence_invalid"
+            );
+        }
+
+        assert_eq!(persistence.sessions.lock().unwrap()[UNREADABLE], damaged);
+        assert_eq!(get(&store, "missing").unwrap_err().code, "agent.not_found");
+        assert_eq!(say(&store, "other", "hi".into()).unwrap().messages.len(), 1);
+    }
+
+    #[test]
+    fn content_that_names_another_session_is_not_stored_over_it() {
+        let persistence = Arc::new(MemoryPersistence::default());
+        let store = SessionStore::on_demand(persistence.clone(), 2).unwrap();
+        let healthy = create(&store, Some("b")).unwrap();
+        let mut nameless = create(&store, Some("c")).unwrap();
+        nameless.profile_id.clear();
+        let mut stored = persistence.sessions.lock().unwrap();
+        stored.insert("a".into(), healthy.clone());
+        stored.insert("c".into(), nameless);
+        drop(stored);
+
+        let store = SessionStore::on_demand(persistence.clone(), 2).unwrap();
+        for id in ["a", "c"] {
+            let refused = say(&store, id, "hello".into()).unwrap_err();
+            assert_eq!(refused.code, "agent.session.persistence_invalid");
+        }
+
+        assert_eq!(persistence.sessions.lock().unwrap()["b"], healthy);
+        assert_eq!(get(&store, "b").unwrap(), healthy);
+    }
+
+    #[test]
+    fn a_subscriber_gets_every_event_of_a_session_that_was_dropped_in_between() {
+        let store = SessionStore::on_demand(Arc::new(MemoryPersistence::default()), 1).unwrap();
+        create(&store, Some("first")).unwrap();
+        let subscription = store.subscribe_events("first", 0).unwrap();
+        record(&store, "first", 1).unwrap();
+        create(&store, Some("second")).unwrap();
+
+        let refused = record(&store, "first", 1).unwrap_err();
+        assert_eq!(refused.code, "agent.session.event_sequence");
+        record(&store, "first", 2).unwrap();
+
+        for sequence in [1, 2] {
+            let events = subscription.next_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(events.unwrap()[0].sequence, sequence);
+        }
+    }
+
+    #[test]
+    fn a_session_that_could_not_be_stored_is_read_again() {
+        let persistence = Arc::new(MemoryPersistence::default());
+        let store = SessionStore::on_demand(persistence.clone(), 2).unwrap();
+        create(&store, Some("chat")).unwrap();
+        let elsewhere = SessionStore::on_demand(persistence.clone(), 2).unwrap();
+        record(&elsewhere, "chat", 1).unwrap();
+        let fail = |fails| {
+            let fail_store = &persistence.fail_store;
+            fail_store.store(fails, Ordering::Release);
+        };
+
+        fail(true);
+        say(&store, "chat", "lost".into()).unwrap_err();
+        fail(false);
+
+        assert_eq!(record(&store, "chat", 2).unwrap().events.len(), 2);
+        assert!(get(&store, "chat").unwrap().messages.is_empty());
     }
 
     #[test]
